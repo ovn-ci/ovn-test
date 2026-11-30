@@ -5300,7 +5300,18 @@ send_garp_rarp(struct rconn *swconn, struct garp_rarp_node *garp_rarp,
      * vif if garp_rarp_max_timeout is not specified otherwise cap the max
      * timeout to garp_rarp_max_timeout. */
     if (continuous || backoff < max_timeout) {
-        announce_time = current_time + backoff;
+        long long int interval = backoff;
+
+        /* In continuous mode every entry ends up announced with the same
+         * period.  All entries are (re)armed at the same time, e.g. when
+         * ovn-controller starts or garp-max-timeout-sec changes, so without
+         * jitter all GARPs of a chassis go out in one burst every period.
+         * Once the backoff reached the configured cap, shorten each interval
+         * by up to 25% so that the announcements spread out over time. */
+        if (continuous && backoff >= max_timeout && interval >= 4) {
+            interval -= random_range(interval / 4);
+        }
+        announce_time = current_time + interval;
     } else {
         announce_time = LLONG_MAX;
     }
