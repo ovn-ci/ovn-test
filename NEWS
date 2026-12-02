@@ -1,5 +1,10 @@
 Post v26.09.0
 --------------
+   - Added "external_ids:ovn-localnet-patch-trunks" to ovn-controller.  When
+     set to true, the patch port of a tagged localnet port on the provider
+     bridge only trunks the VLAN of the localnet port, so that broadcast and
+     multicast frames are not flooded to the patch ports of all localnet
+     ports on that bridge.
    - ovn-nbctl lr-policy-del, when not passed a --chain value, can now delete
      matching policies with any chain value.
    - ovn-nbctl lr-policy-del will now return non-zero and emit an error

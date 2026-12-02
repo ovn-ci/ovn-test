@@ -285,6 +285,20 @@
         <code>physnet1:br-eth0,physnet2:br-eth1</code>.
       </dd>
 
+      <dt><code>external_ids:ovn-localnet-patch-trunks</code></dt>
+      <dd>
+        If set to <code>true</code>, <code>ovn-controller</code> sets the
+        <code>trunks</code> column of the patch port that it creates on the
+        bridge of <code>ovn-bridge-mappings</code> for a localnet port with
+        a VLAN tag to that tag.  With many tagged localnet ports on the same
+        bridge, this stops the <code>NORMAL</code> action of that bridge
+        from flooding every broadcast and multicast frame to the patch ports
+        of all of them.  Patch ports of untagged localnet ports, and the
+        <code>br-int</code> side of all patch ports, are left unchanged.
+        Setting it back to <code>false</code> does not clear trunks that
+        were already set.  The default is <code>false</code>.
+      </dd>
+
       <dt><code>external_ids:ovn-encap-csum</code></dt>
       <dd>
         <code>ovn-encap-csum</code> indicates that encapsulation checksums can

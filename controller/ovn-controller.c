@@ -1003,6 +1003,10 @@ ctrl_register_ovs_idl(struct ovsdb_idl *ovs_idl)
     ovsdb_idl_add_column(ovs_idl, &ovsrec_open_vswitch_col_datapaths);
     ovsdb_idl_add_table(ovs_idl, &ovsrec_table_interface);
     ovsdb_idl_add_table(ovs_idl, &ovsrec_table_port);
+    /* Used by patch.c for "ovn-localnet-patch-trunks". */
+    ovsdb_idl_add_column(ovs_idl, &ovsrec_port_col_trunks);
+    ovsdb_idl_add_column(ovs_idl, &ovsrec_open_vswitch_col_next_cfg);
+    ovsdb_idl_omit_alert(ovs_idl, &ovsrec_open_vswitch_col_next_cfg);
     ovsdb_idl_add_table(ovs_idl, &ovsrec_table_bridge);
     ovsdb_idl_add_column(ovs_idl, &ovsrec_bridge_col_ports);
     ovsdb_idl_add_column(ovs_idl, &ovsrec_bridge_col_name);
