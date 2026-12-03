@@ -7839,6 +7839,31 @@ build_acl_sample_est_stateful_flows(const struct ovn_datapath *od,
 
 static void build_acl_reject_action(struct ds *actions, bool is_ingress);
 
+static void
+build_acl_sample_generic_new_action(struct ds *actions,
+                                    const struct nbrec_sample_collector *coll,
+                                    uint8_t sample_domain_id)
+{
+    ds_put_format(actions, "flags.pkt_sampled = 1; "
+                           "sample(probability=%"PRIu16","
+                           "collector_set=%"PRIu32","
+                           "obs_domain=%"PRIu32","
+                           "obs_point="REG_OBS_POINT_ID_NEW");"
+                           " next;",
+                           (uint16_t) coll->probability,
+                           (uint32_t) coll->set_id,
+                           sample_domain_id);
+}
+
+/* A stateful to-lport ACL can see untracked traffic after
+ * skip_port_from_conntrack() clears the conntrack state. */
+static const char *
+acl_sample_new_ct_match(const struct ovn_stage *stage)
+{
+    return stage == S_SWITCH_OUT_ACL_SAMPLE ? " && (ct.new || !ct.trk)"
+                                            : " && ct.new";
+}
+
 /* This builds a generic logical flow that samples traffic
  * that hit a stateless/stateful ACL that has sampling enabled with
  * single collector and all chassis supporting the sample with match action.
@@ -7856,32 +7881,13 @@ build_acl_sample_generic_new_flows(const struct ovn_datapath *od,
     ds_clear(match);
     ds_clear(actions);
 
-    /* Match on new connections.  However, for stateful to-lport ACLs, due to
-     * skip_port_from_conntrack() conntrack state might be cleared, so
-     * take that into account too. */
-    const char *new_conn_match = "ip";
-    if (stateful) {
-        if (stage != S_SWITCH_OUT_ACL_SAMPLE) {
-            new_conn_match = "ip && ct.new";
-        } else {
-            new_conn_match = "ip && (ct.new || !ct.trk)";
-        }
-    }
-
-    ds_put_format(match, "%s && "REG_OBS_COLLECTOR_ID_NEW" == %"PRIu8" && "
-                         REGBIT_ACL_OBS_STAGE " == %"PRIu8, new_conn_match,
+    ds_put_format(match, "ip%s && "REG_OBS_COLLECTOR_ID_NEW" == %"PRIu8" && "
+                         REGBIT_ACL_OBS_STAGE " == %"PRIu8,
+                         stateful ? acl_sample_new_ct_match(stage) : "",
                          (uint8_t) coll->id,
                          (uint8_t) obs_stage);
 
-    ds_put_format(actions, "flags.pkt_sampled = 1; "
-                           "sample(probability=%"PRIu16","
-                           "collector_set=%"PRIu32","
-                           "obs_domain=%"PRIu32","
-                           "obs_point="REG_OBS_POINT_ID_NEW");"
-                           " next;",
-                           (uint16_t) coll->probability,
-                           (uint32_t) coll->set_id,
-                           sample_domain_id);
+    build_acl_sample_generic_new_action(actions, coll, sample_domain_id);
 
     ovn_lflow_add(lflows, od, stage, stateful ? 1000 : 900, ds_cstr(match),
                   ds_cstr(actions), lflow_ref);
@@ -7948,6 +7954,69 @@ acl_use_generic_sample_flows(const struct nbrec_sample *sample,
     return sample && sample->n_collectors == 1 && features->sample_with_reg;
 }
 
+/* This builds a logical flow that samples traffic dropped or rejected by a
+ * stateful-switch ACL that has sampling enabled.  Unlike allowed traffic,
+ * a drop/reject verdict applies to every packet that matches the ACL,
+ * regardless of its connection tracking state: untracked packets and
+ * packets of previously established connections are denied too.  Sample
+ * all of them. */
+static void
+build_acl_sample_drop_flows(const struct ovn_datapath *od,
+                            struct lflow_table *lflows,
+                            const struct ovn_stage *stage,
+                            enum acl_observation_stage obs_stage,
+                            struct ds *match, struct ds *actions,
+                            const struct nbrec_acl *acl,
+                            const struct chassis_features *features,
+                            uint8_t sample_domain_id,
+                            struct lflow_ref *lflow_ref)
+{
+    ds_clear(match);
+    ds_clear(actions);
+
+    ds_put_cstr(match, "ip && "REGBIT_ACL_LABEL" == 1 && ("
+                       REGBIT_ACL_VERDICT_DROP" == 1 || "
+                       REGBIT_ACL_VERDICT_REJECT" == 1) && ");
+    ds_put_format(match, REGBIT_ACL_OBS_STAGE" == %"PRIu8" && ",
+                  (uint8_t) obs_stage);
+
+    uint16_t priority = 1300;
+    if (!acl->label && acl_use_generic_sample_flows(acl->sample_new,
+                                                    features)) {
+        const struct nbrec_sample_collector *coll =
+            acl->sample_new->collectors[0];
+        ds_put_format(match, REG_OBS_COLLECTOR_ID_NEW" == %"PRIu8,
+                      (uint8_t) coll->id);
+        if (sample_domain_id == SAMPLING_APP_ID_NONE) {
+            /* The existing generic new sampler uses domain zero when
+             * acl-new is unset. Preserve its conntrack match. Other denied
+             * packets must still reach the ACL action stage. */
+            ovn_lflow_add(lflows, od, stage, priority, ds_cstr(match),
+                          "next;", lflow_ref);
+            ds_put_cstr(match, acl_sample_new_ct_match(stage));
+            priority++;
+        }
+        build_acl_sample_generic_new_action(actions, coll, sample_domain_id);
+    } else {
+        build_acl_sample_register_match(match, acl, acl->sample_new);
+        if (features->sample_with_reg) {
+            ds_put_cstr(match, " && "REG_OBS_COLLECTOR_ID_NEW" == 0");
+        }
+        if (sample_domain_id == SAMPLING_APP_ID_NONE) {
+            ds_put_cstr(actions, "next;");
+        } else {
+            build_acl_sample_action(actions, acl, acl->sample_new,
+                                    sample_domain_id);
+        }
+    }
+
+    /* The current deny verdict takes precedence over the established
+     * connection samplers (priority 1200 and lower). */
+    ovn_lflow_add(lflows, od, stage, priority, ds_cstr(match),
+                  ds_cstr(actions),
+                  lflow_ref, WITH_HINT(&acl->header_));
+}
+
 /* This builds all ACL sampling related logical flows:
  * - for packets creating new connections
  * - for packets that are part of an existing connection
@@ -8000,6 +8069,14 @@ build_acl_sample_flows(const struct ls_stateful_record *ls_stateful_rec,
                                                        SAMPLING_APP_ACL_NEW);
     uint8_t sample_est_domain_id = sampling_app_get_id(sampling_apps,
                                                        SAMPLING_APP_ACL_EST);
+
+    if (ls_stateful_rec->has_stateful_acl && acl->sample_new
+        && (!strcmp(acl->action, "drop") || !strcmp(acl->action, "reject"))) {
+        build_acl_sample_drop_flows(od, lflows, stage, obs_stage, match,
+                                    actions, acl, features,
+                                    sample_new_domain_id, lflow_ref);
+        return;
+    }
 
     if (acl_use_generic_sample_flows(acl->sample_new, features)) {
         build_acl_sample_generic_new_flows(od, lflows, stage, obs_stage,
