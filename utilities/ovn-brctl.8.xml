@@ -1,0 +1,250 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manpage program="ovn-brctl" section="8" title="ovn-brctl">
+    <h1>Name</h1>
+    <p>
+      ovn-brctl -- Open Virtual Network bridge controller DB management utility
+    </p>
+
+    <h1>Synopsis</h1>
+    <p>
+      <code>ovn-brctl</code> [<var>options</var>] <var>command</var>
+      [<var>arg</var>...]
+    </p>
+
+    <h1>Description</h1>
+    <p>
+      The <code>ovn-brctl</code> program configures the
+      <code>OVN_Bridge_Controller</code> database by providing a high-level
+      interface to its configuration database.  See <code>ovn-br</code>(5) for
+      comprehensive documentation of the database schema.
+    </p>
+
+    <p>
+      <code>ovn-brctl</code> connects to an <code>ovsdb-server</code> process
+      that maintains an <code>OVN_Bridge_Controller</code> configuration
+      database.  Using this connection, it queries and possibly applies changes
+      to the database, depending on the supplied commands.
+    </p>
+
+    <p>
+      <code>ovn-brctl</code> can perform any number of commands in a single
+      run, implemented as a single atomic transaction against the database.
+    </p>
+
+    <p>
+      The <code>ovn-brctl</code> command line begins with global options (see
+      <code>Options</code> below for details).  The global options are followed
+      by one or more commands.  Each command should begin with <code>--</code>
+      by itself as a command-line argument, to separate it from the following
+      commands.  (The <code>--</code> before the first command is optional.)
+      The command itself starts with command-specific options, if any, followed
+      by the command name and any arguments.
+    </p>
+
+    <h1>General Commands</h1>
+    <dl>
+      <dt><code>init</code></dt>
+      <dd>
+        Initializes the database, if it is empty.  If the database has already
+        been initialized, this command has no effect.
+      </dd>
+
+      <dt><code>show</code> [<var>bridge</var>]</dt>
+      <dd>
+        Prints a brief overview of the database contents.  If <var>bridge</var>
+        is specified, prints only the overview for that bridge (identified by
+        name or UUID).
+      </dd>
+    </dl>
+
+    <h1>Bridge Commands</h1>
+    <dl>
+      <dt><code>add-br</code> <var>bridge</var></dt>
+      <dd>
+        Creates a new bridge named <var>bridge</var>.  Bridge names must be
+        unique; adding a duplicate name results in an error.
+      </dd>
+
+      <dt><code>del-br</code> <var>bridge</var></dt>
+      <dd>
+        Deletes <var>bridge</var> (identified by name or UUID).  It is an error
+        if <var>bridge</var> does not exist.
+      </dd>
+    </dl>
+
+    <h1>Logical Flow Commands</h1>
+    <dl>
+      <dt>
+        [<code>--uuid</code>] <code>lflow-list</code> [<var>bridge</var>]
+        [<var>lflow</var>...]
+      </dt>
+      <dt>
+        [<code>--uuid</code>] <code>dump-flows</code> [<var>bridge</var>]
+        [<var>lflow</var>...]
+      </dt>
+      <dd>
+        <p>
+          Lists logical flows.  If <var>bridge</var> is specified, only lists
+          flows for that bridge (identified by name or UUID).  If one or more
+          <var>lflow</var> UUIDs (or partial UUIDs) are specified, only prints
+          matching logical flows.
+        </p>
+
+        <p>
+          If <code>--uuid</code> is specified, the output includes the first 32
+          bits of each logical flow's UUID.
+        </p>
+
+        <p>
+          <code>dump-flows</code> is an alias for <code>lflow-list</code>.
+        </p>
+      </dd>
+
+      <dt>
+        <code>add-flow</code> <var>bridge</var> <var>table</var>
+        <var>priority</var> <var>match</var> <var>action</var>
+      </dt>
+      <dd>
+        Adds a logical flow to <var>bridge</var> in <var>table</var> (range
+        0 to 55) with the specified <var>priority</var> (range 0 to 32767),
+        <var>match</var> expression, and <var>action</var>.
+      </dd>
+
+      <dt><code>del-flow</code> <var>uuid</var></dt>
+      <dd>
+        Deletes the logical flow identified by <var>uuid</var>.
+      </dd>
+
+      <dt><code>del-flows</code> [<var>bridge</var>]</dt>
+      <dd>
+        Deletes all logical flows for <var>bridge</var>, or all logical flows
+        across all bridges if <var>bridge</var> is omitted.
+      </dd>
+    </dl>
+
+    <h1>Database Commands</h1>
+    <p>
+      These commands query and modify the contents of <code>ovsdb</code>
+      tables.  They are a slight abstraction of the <code>ovsdb</code>
+      interface and as such they operate at a lower level than other
+      <code>ovn-brctl</code> commands.
+    </p>
+
+    <p><var>Identifying Tables, Records, and Columns</var></p>
+    <p>
+      Each of these commands has a <var>table</var> parameter to identify a
+      table within the database.  Many of them also take a <var>record</var>
+      parameter that identifies a particular record within a table.  The
+      <var>record</var> parameter may be the UUID for a record, which may be
+      abbreviated to its first 4 (or more) hex digits, as long as that is
+      unique.  Many tables offer additional ways to identify records.  Some
+      commands also take <var>column</var> parameters that identify a
+      particular field within the records in a table.
+    </p>
+
+    <p>
+      For a list of tables and their columns, see <code>ovn-br</code>(5).
+    </p>
+
+  <xi:include href="lib/db-ctl-base.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+
+    <h1>Options</h1>
+    <dl>
+      <dt><code>--db</code> <var>database</var></dt>
+      <dd>
+        The OVSDB database remote to contact.  If the <env>OVN_BR_DB</env>
+        environment variable is set, its value is used as the default.
+        Otherwise, the default is
+        <code>unix:@OVN_RUNDIR@/ovnbr_db.sock</code>.
+      </dd>
+
+      <dt><code>--leader-only</code></dt>
+      <dt><code>--no-leader-only</code></dt>
+      <dd>
+        By default, or with <code>--leader-only</code>, when the database
+        server is a clustered database, <code>ovn-brctl</code> will avoid
+        servers other than the cluster leader.  With
+        <code>--no-leader-only</code>, <code>ovn-brctl</code> will use any
+        server in the cluster, which means that for read-only transactions it
+        can report and act on stale data.
+      </dd>
+
+      <dt><code>--shuffle-remotes</code></dt>
+      <dt><code>--no-shuffle-remotes</code></dt>
+      <dd>
+        By default, or with <code>--shuffle-remotes</code>, when there are
+        multiple remotes specified in the OVSDB connection string specified by
+        <code>--db</code> or the <env>OVN_BR_DB</env> environment variable,
+        the order of the remotes will be shuffled before the client tries to
+        connect.  With <code>--no-shuffle-remotes</code>, the remotes are
+        tried in the specified order.
+      </dd>
+
+      <dt><code>--dry-run</code></dt>
+      <dd>
+        Prevents <code>ovn-brctl</code> from really modifying the database.
+      </dd>
+
+      <dt><code>--oneline</code></dt>
+      <dd>
+        Modifies the output format so that the output for each command is
+        printed on a single line.
+      </dd>
+
+      <dt><code>-t</code> <var>secs</var></dt>
+      <dt><code>--timeout=</code><var>secs</var></dt>
+      <dd>
+        By default, <code>ovn-brctl</code> waits forever for a response from
+        the database.  This option limits runtime to approximately
+        <var>secs</var> seconds (must be a positive integer).
+      </dd>
+    </dl>
+
+    <h2>Logging Options</h2>
+  <xi:include href="lib/vlog.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+
+    <h2>Table Formatting Options</h2>
+    <p>
+      These options control the format of output from the <code>list</code> and
+      <code>find</code> commands.
+    </p>
+  <xi:include href="lib/table.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+
+    <h2>PKI Options</h2>
+    <p>
+      PKI configuration is required to use SSL/TLS for the connection to the
+      database.
+    </p>
+  <xi:include href="lib/ssl.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+  <xi:include href="lib/ssl-bootstrap.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+
+    <h2>Other Options</h2>
+  <xi:include href="lib/common.xml" xmlns:xi="http://www.w3.org/2003/XInclude"/>
+
+    <h1>Environment</h1>
+    <dl>
+      <dt><env>OVN_BR_DB</env></dt>
+      <dd>
+        If set, specifies the default OVSDB database remote to contact when
+        <code>--db</code> is not specified.
+      </dd>
+
+      <dt><env>OVN_brctl_OPTIONS</env></dt>
+      <dd>
+        If set, a set of options for <code>ovn-brctl</code> to apply
+        automatically, before any command-line options.
+      </dd>
+
+      <dt><env>OVN_PR_DAEMON</env></dt>
+      <dd>
+        If set, this should name the Unix domain socket for an
+        <code>ovn-brctl</code> server process.
+      </dd>
+    </dl>
+
+    <h1>See Also</h1>
+    <p>
+      <code>ovn-br</code>(5),
+      <code>ovn-br-controller</code>(8).
+    </p>
+</manpage>
