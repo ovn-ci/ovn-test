@@ -4611,3 +4611,281 @@ OVN_CLEANUP([hv2], [hv1
 /No encap type and\/or ip on chassis 'hv1'. Deleting chassis/d])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - localnet patch port trunks])
+AT_KEYWORDS([ovn localnet patch trunks])
+ovn_start
+net_add n1
+sim_add hv1
+as hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+ovs-vsctl add-br br-eth0 -- add-port br-eth0 eth0 -- set interface eth0 type=dummy
+ovs-vsctl set Open_vSwitch . external-ids:ovn-bridge-mappings=physnet1:br-eth0
+
+check ovn-nbctl ls-add ls1 -- lsp-add ls1 ln1 -- lsp-set-type ln1 localnet \
+    -- lsp-set-addresses ln1 unknown -- lsp-set-options ln1 network_name=physnet1 \
+    -- set logical_switch_port ln1 tag_request=101 -- lsp-add ls1 vif1
+check ovn-nbctl ls-add ls2 -- lsp-add ls2 ln2 -- lsp-set-type ln2 localnet \
+    -- lsp-set-addresses ln2 unknown -- lsp-set-options ln2 network_name=physnet1 \
+    -- lsp-add ls2 vif2
+check ovs-vsctl add-port br-int vif1 -- set interface vif1 external-ids:iface-id=vif1 \
+    -- add-port br-int vif2 -- set interface vif2 external-ids:iface-id=vif2
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth0 | grep -q patch-ln1-to-br-int])
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth0 | grep -q patch-ln2-to-br-int])
+
+trunks() {
+    ovs-vsctl --bare --columns=trunks find port name=$1
+}
+
+# ovn-controller bumps next_cfg when it changes the trunks of an existing
+# port, and only then.  ovs-vsctl bumps it too unless --no-wait is given.
+next_cfg() {
+    ovs-vsctl --no-wait get Open_vSwitch . next_cfg
+}
+
+# Number of times a broadcast with VLAN $1 from the uplink enters br-int,
+# i.e. how many patch ports NORMAL on br-eth0 floods it to.
+flood() {
+    ovs-appctl ofproto/trace br-eth0 \
+        "in_port=eth0,dl_vlan=$1,dl_dst=ff:ff:ff:ff:ff:ff,arp,arp_op=1" \
+        | grep -c 'bridge("br-int")'
+}
+
+# Disabled by default: flooded to both patch ports, next_cfg left alone.
+cfg=$(next_cfg)
+check ovn-nbctl --wait=hv lsp-add ls1 vif3
+AT_CHECK([test -z "$(trunks patch-ln1-to-br-int)"])
+AT_CHECK([test "$(flood 999)" = 2])
+AT_CHECK([test "$(next_cfg)" = $cfg])
+
+# Enabled: the physical bridge side of a tagged localnet port trunks only its
+# tag; the untagged one and the br-int side are left without trunks.
+check ovs-vsctl --no-wait set Open_vSwitch . \
+    external-ids:ovn-localnet-patch-trunks=true
+OVS_WAIT_UNTIL([test "$(trunks patch-ln1-to-br-int)" = 101])
+AT_CHECK([test "$(next_cfg)" -gt $cfg])
+AT_CHECK([test -z "$(trunks patch-ln2-to-br-int)"])
+AT_CHECK([test -z "$(trunks patch-br-int-to-ln1)"])
+# ovs-vswitchd applies it: VLAN 999 now only reaches the untagged ln2.
+OVS_WAIT_UNTIL([test "$(flood 999)" = 1])
+AT_CHECK([test "$(flood 101)" = 2])
+
+# Trunks already in sync: next_cfg left alone.
+cfg=$(next_cfg)
+check ovn-nbctl --wait=hv lsp-del vif3
+AT_CHECK([test "$(next_cfg)" = $cfg])
+
+# Tag change follows.
+check ovn-nbctl --wait=hv set logical_switch_port ln1 tag_request=102
+OVS_WAIT_UNTIL([test "$(trunks patch-ln1-to-br-int)" = 102])
+AT_CHECK([test "$(next_cfg)" -gt $cfg])
+OVS_WAIT_UNTIL([test "$(flood 101)" = 1])
+AT_CHECK([test "$(flood 102)" = 2])
+
+# A recreated patch port gets the trunks again.  That is a new port, which
+# ovs-vswitchd is alerted to, so next_cfg is left alone.
+cfg=$(next_cfg)
+check ovs-vsctl --no-wait del-port br-eth0 patch-ln1-to-br-int
+OVS_WAIT_UNTIL([test "$(trunks patch-ln1-to-br-int)" = 102])
+check ovn-nbctl --wait=hv sync
+AT_CHECK([test "$(next_cfg)" = $cfg])
+
+# Tag removed (both the requested and the assigned tag): trunks cleared.
+check ovn-nbctl --wait=hv clear logical_switch_port ln1 tag_request \
+    -- clear logical_switch_port ln1 tag
+OVS_WAIT_UNTIL([test -z "$(ovn-sbctl --bare --columns=tag find port_binding logical_port=ln1)"])
+OVS_WAIT_UNTIL([test -z "$(trunks patch-ln1-to-br-int)"])
+AT_CHECK([test "$(next_cfg)" -gt $cfg])
+
+# ovn-controller is still alive.
+AT_CHECK([ovn-appctl -t ovn-controller version], [0], [ignore])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - localnet patch port trunks -- same VLAN on two bridges])
+AT_KEYWORDS([ovn localnet trunks_bridges])
+ovn_start
+net_add n1
+sim_add hv1
+as hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+ovs-vsctl add-br br-eth0 -- add-port br-eth0 eth0 -- set interface eth0 type=dummy
+ovs-vsctl add-br br-eth1 -- add-port br-eth1 eth1 -- set interface eth1 type=dummy
+ovs-vsctl set Open_vSwitch . \
+    external-ids:ovn-bridge-mappings=physnet1:br-eth0,physnet2:br-eth1
+
+# ln1: physnet1 VLAN 101, ln2: physnet2 VLAN 101 (same VLAN, other bridge),
+# ln3: physnet2 VLAN 102.
+for i in 1 2 3; do
+    case $i in 1) net=physnet1 tag=101;; 2) net=physnet2 tag=101;; 3) net=physnet2 tag=102;; esac
+    check ovn-nbctl ls-add ls$i -- lsp-add ls$i ln$i -- lsp-set-type ln$i localnet \
+        -- lsp-set-addresses ln$i unknown -- lsp-set-options ln$i network_name=$net \
+        -- set logical_switch_port ln$i tag_request=$tag -- lsp-add ls$i vif$i
+    check ovs-vsctl add-port br-int vif$i -- set interface vif$i external-ids:iface-id=vif$i
+done
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth0 | grep -q patch-ln1-to-br-int])
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth1 | grep -q patch-ln2-to-br-int])
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth1 | grep -q patch-ln3-to-br-int])
+
+trunks() {
+    ovs-vsctl --bare --columns=trunks find port name=$1
+}
+# flood BRIDGE UPLINK VLAN: how many patch ports NORMAL floods a broadcast to.
+flood() {
+    ovs-appctl ofproto/trace $1 \
+        "in_port=$2,dl_vlan=$3,dl_dst=ff:ff:ff:ff:ff:ff,arp,arp_op=1" \
+        | grep -c 'bridge("br-int")'
+}
+
+AT_CHECK([test "$(flood br-eth0 eth0 999)" = 1])
+AT_CHECK([test "$(flood br-eth1 eth1 999)" = 2])
+
+check ovs-vsctl set Open_vSwitch . external-ids:ovn-localnet-patch-trunks=true
+OVS_WAIT_UNTIL([test "$(trunks patch-ln1-to-br-int)" = 101])
+OVS_WAIT_UNTIL([test "$(trunks patch-ln2-to-br-int)" = 101])
+OVS_WAIT_UNTIL([test "$(trunks patch-ln3-to-br-int)" = 102])
+OVS_WAIT_UNTIL([test "$(flood br-eth1 eth1 999)" = 0])
+# VLAN 101 on each bridge reaches only that bridge's localnet port.
+AT_CHECK([test "$(flood br-eth0 eth0 101)" = 1])
+AT_CHECK([test "$(flood br-eth1 eth1 101)" = 1])
+AT_CHECK([test "$(flood br-eth1 eth1 102)" = 1])
+AT_CHECK([test "$(flood br-eth0 eth0 999)" = 0])
+
+# physnet2 moved to br-eth0: its ports are recreated there with trunks,
+# and VLAN 101 on br-eth0 now reaches ln1 and ln2.
+check ovs-vsctl set Open_vSwitch . \
+    external-ids:ovn-bridge-mappings=physnet1:br-eth0,physnet2:br-eth0
+OVS_WAIT_UNTIL([ovs-vsctl list-ports br-eth0 | grep -q patch-ln2-to-br-int])
+OVS_WAIT_UNTIL([test -z "$(ovs-vsctl list-ports br-eth1 | grep patch-)"])
+OVS_WAIT_UNTIL([test "$(trunks patch-ln2-to-br-int)" = 101])
+OVS_WAIT_UNTIL([test "$(trunks patch-ln3-to-br-int)" = 102])
+OVS_WAIT_UNTIL([test "$(flood br-eth0 eth0 101)" = 2])
+AT_CHECK([test "$(flood br-eth0 eth0 102)" = 1])
+
+AT_CHECK([ovn-appctl -t ovn-controller version], [0], [ignore])
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - localnet patch port trunks -- mixed Geneve and VLAN])
+AT_KEYWORDS([ovn localnet trunks_mixed])
+CHECK_SCAPY
+AT_SKIP_IF([test $HAVE_TCPDUMP = no])
+ovn_start
+net_add n1
+
+# Geneve tunnels and VLAN localnets share br-phys (the tunnel IP is on it).
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+    ovs-vsctl set Open_vSwitch . external-ids:ovn-bridge-mappings=phys:br-phys \
+        external-ids:ovn-localnet-patch-trunks=true
+done
+
+add_vif() { # hv port mac ip
+    as $1 ovs-vsctl add-port br-int vif-$2 -- set interface vif-$2 \
+        external-ids:iface-id=$2 options:tx_pcap=$1/vif-$2-tx.pcap \
+        options:rxq_pcap=$1/vif-$2-rx.pcap
+    check ovn-nbctl lsp-set-addresses $2 "$3 $4"
+}
+add_localnet() { # ls name tag
+    check ovn-nbctl lsp-add $1 $2 -- lsp-set-type $2 localnet \
+        -- lsp-set-addresses $2 unknown -- lsp-set-options $2 network_name=phys \
+        -- set logical_switch_port $2 tag_request=$3
+}
+
+# lsg: Geneve overlay.  lsv: VLAN 101.  lsw: VLAN 102.  ext: VLAN 200 external
+# network behind lr, gateway on hv1.
+check ovn-nbctl ls-add lsg -- ls-add lsv -- ls-add lsw -- ls-add ext
+check ovn-nbctl lsp-add lsg g1 -- lsp-add lsg g2 -- lsp-add lsv v1 \
+    -- lsp-add lsv v2 -- lsp-add lsw w1
+add_localnet lsv lnv 101
+add_localnet lsw lnw 102
+add_localnet ext lne 200
+check ovn-nbctl lr-add lr \
+    -- lrp-add lr lrp-g 00:00:00:00:ff:01 10.0.0.1/24 \
+    -- lrp-add lr lrp-ext 00:00:00:00:ff:02 172.16.0.1/24 \
+    -- lrp-set-gateway-chassis lrp-ext hv1 \
+    -- lsp-add lsg lsg-lr -- lsp-set-type lsg-lr router \
+    -- lsp-set-addresses lsg-lr router -- lsp-set-options lsg-lr router-port=lrp-g \
+    -- lsp-add ext ext-lr -- lsp-set-type ext-lr router \
+    -- lsp-set-addresses ext-lr router -- lsp-set-options ext-lr router-port=lrp-ext \
+    -- static-mac-binding-add lrp-ext 172.16.0.100 f0:00:00:00:01:00
+add_vif hv1 g1 00:00:00:00:00:11 10.0.0.11
+add_vif hv2 g2 00:00:00:00:00:12 10.0.0.12
+add_vif hv1 v1 00:00:00:00:00:21 10.1.0.21
+add_vif hv2 v2 00:00:00:00:00:22 10.1.0.22
+add_vif hv1 w1 00:00:00:00:00:31 10.2.0.31
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+trunks() { # hv port
+    as $1 ovs-vsctl --bare --columns=trunks find port name=$2
+}
+OVS_WAIT_UNTIL([test "$(trunks hv1 patch-lnv-to-br-int)" = 101])
+OVS_WAIT_UNTIL([test "$(trunks hv2 patch-lnv-to-br-int)" = 101])
+OVS_WAIT_UNTIL([test "$(trunks hv1 patch-lnw-to-br-int)" = 102])
+OVS_WAIT_UNTIL([test "$(trunks hv1 patch-lne-to-br-int)" = 200])
+
+cnt() { # pcap filter
+    tcpdump -nr $1 -e "$2" 2>/dev/null | wc -l
+}
+
+# 1. Geneve overlay between hv1 and hv2.
+pkt="$(fmt_pkt \
+    "Ether(dst='00:00:00:00:00:12', src='00:00:00:00:00:11')/ \
+     IP(src='10.0.0.11', dst='10.0.0.12')/UDP(sport=1111, dport=1111)")"
+OVS_WAIT_UNTIL([as hv1 ovs-appctl netdev-dummy/receive vif-g1 "$pkt" && test $(cnt hv2/vif-g2-tx.pcap 'src host 10.0.0.11 and udp port 1111') -ge 1])
+AT_CHECK([test $(cnt hv1/br-phys_n1-tx.pcap 'udp port 6081') -ge 1])
+
+# 2. VLAN localnet between hv1 and hv2: leaves hv1 tagged 101.
+check as hv1 ovs-appctl netdev-dummy/receive vif-v1 "$(fmt_pkt \
+    "Ether(dst='00:00:00:00:00:22', src='00:00:00:00:00:21')/ \
+     IP(src='10.1.0.21', dst='10.1.0.22')/UDP(sport=2222, dport=2222)")"
+OVS_WAIT_UNTIL([test $(cnt hv2/vif-v2-tx.pcap 'src host 10.1.0.21 and udp port 2222') -ge 1])
+AT_CHECK([test $(cnt hv1/br-phys_n1-tx.pcap 'vlan 101 and udp port 2222') -ge 1])
+
+# 3. A physical host on VLAN 101 reaches v1; the same frame on VLAN 102 does not.
+for vlan in 101 102; do
+    check as hv1 ovs-appctl netdev-dummy/receive br-phys_n1 "$(fmt_pkt \
+        "Ether(dst='00:00:00:00:00:21', src='f0:00:00:00:01:01')/Dot1Q(vlan=$vlan)/ \
+         IP(src='10.1.0.99', dst='10.1.0.21')/UDP(sport=3333, dport=$vlan)")"
+done
+OVS_WAIT_UNTIL([test $(cnt hv1/vif-v1-tx.pcap 'src host 10.1.0.99 and udp dst port 101') -ge 1])
+AT_CHECK([test $(cnt hv1/vif-v1-tx.pcap 'src host 10.1.0.99 and udp dst port 102') = 0])
+# Broadcast from the physical host on VLAN 102 reaches w1 only.
+check as hv1 ovs-appctl netdev-dummy/receive br-phys_n1 "$(fmt_pkt \
+    "Ether(dst='ff:ff:ff:ff:ff:ff', src='f0:00:00:00:01:02')/Dot1Q(vlan=102)/ \
+     ARP(op=1, hwsrc='f0:00:00:00:01:02', psrc='10.2.0.99', pdst='10.2.0.77')")"
+OVS_WAIT_UNTIL([test $(cnt hv1/vif-w1-tx.pcap 'arp and src host 10.2.0.99') -ge 1])
+AT_CHECK([test $(cnt hv1/vif-v1-tx.pcap 'arp and src host 10.2.0.99') = 0])
+
+# 4. Geneve tenant on hv2 -> router -> VLAN 200 external network via hv1.
+pkt="$(fmt_pkt \
+    "Ether(dst='00:00:00:00:ff:01', src='00:00:00:00:00:12')/ \
+     IP(src='10.0.0.12', dst='172.16.0.100', ttl=64)/UDP(sport=4444, dport=4444)")"
+OVS_WAIT_UNTIL([as hv2 ovs-appctl netdev-dummy/receive vif-g2 "$pkt" && test $(cnt hv1/br-phys_n1-tx.pcap 'vlan 200 and ether dst f0:00:00:00:01:00 and udp port 4444') -ge 1])
+
+# 5. Physical host on VLAN 200 -> router on hv1 -> Geneve -> g2 on hv2.
+pkt="$(fmt_pkt \
+    "Ether(dst='00:00:00:00:ff:02', src='f0:00:00:00:01:00')/Dot1Q(vlan=200)/ \
+     IP(src='172.16.0.100', dst='10.0.0.12', ttl=64)/UDP(sport=5555, dport=5555)")"
+OVS_WAIT_UNTIL([as hv1 ovs-appctl netdev-dummy/receive br-phys_n1 "$pkt" && test $(cnt hv2/vif-g2-tx.pcap 'src host 172.16.0.100 and udp port 5555') -ge 1])
+
+for i in 1 2; do
+    AT_CHECK([as hv$i ovn-appctl -t ovn-controller version], [0], [ignore])
+done
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
