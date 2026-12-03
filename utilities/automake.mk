@@ -5,6 +5,7 @@ scripts_DATA += utilities/ovn-lib
 
 man_MANS += \
     utilities/ovn-ctl.8 \
+    utilities/ovn-brctl.8 \
     utilities/ovn-nbctl.8 \
     utilities/ovn-sbctl.8 \
     utilities/ovn-ic-nbctl.8 \
@@ -26,6 +27,7 @@ EXTRA_DIST += \
     utilities/ovn-ctl.8.xml \
     utilities/ovn-tmpfiles.conf.in \
     utilities/ovn-sysusers.conf.in \
+    utilities/ovn-brctl.8.xml \
     utilities/ovn-nbctl.8.xml \
     utilities/ovn-sbctl.8.xml \
     utilities/ovn-ic-nbctl.8.xml \
@@ -48,6 +50,7 @@ CLEANFILES += \
     utilities/ovn-lib \
     utilities/ovn-tmpfiles.conf \
     utilities/ovn-sysusers.conf \
+    utilities/ovn-brctl.8 \
     utilities/ovn-nbctl.8 \
     utilities/ovn-sbctl.8 \
     utilities/ovn-ic-nbctl.8 \

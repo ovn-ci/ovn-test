@@ -61,6 +61,10 @@ The remainder are still in roff format and can be found below:
      - `(pdf) <http://www.ovn.org/support/dist-docs/ovn-br-controller.8.pdf>`__
      - `(html) <http://www.ovn.org/support/dist-docs/ovn-br-controller.8.html>`__
      - `(plain text) <http://www.ovn.org/support/dist-docs/ovn-br-controller.8.txt>`__
+   * - ovn-brctl(8)
+     - `(pdf) <http://www.ovn.org/support/dist-docs/ovn-brctl.8.pdf>`__
+     - `(html) <http://www.ovn.org/support/dist-docs/ovn-brctl.8.html>`__
+     - `(plain text) <http://www.ovn.org/support/dist-docs/ovn-brctl.8.txt>`__
    * - ovn-controller(8)
      - `(pdf) <http://www.ovn.org/support/dist-docs/ovn-controller.8.pdf>`__
      - `(html) <http://www.ovn.org/support/dist-docs/ovn-controller.8.html>`__
