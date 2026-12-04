@@ -51,10 +51,26 @@ struct ne_table_msg {
     struct ne_nl_received_neigh nd; /* Data parsed from this message. */
 };
 
+/* Handles a dump record.  The reply buffer is borrowed for this call. */
+typedef void ne_nl_dump_handler(struct ofpbuf *reply, void *aux);
+
+/* Neighbor Netlink transport.  Both callbacks are required.
+ * 'dump' calls its handler synchronously with each record, stores the
+ * terminal message flags in '*done_flags', and returns 0 or a positive errno.
+ * 'transact' sends a neighbor update and returns 0 or a positive errno. */
+struct ne_nl_ops {
+    int (*dump)(const struct ofpbuf *request, ne_nl_dump_handler *,
+                void *aux, uint32_t *done_flags);
+    int (*transact)(const struct ofpbuf *request);
+};
+
+extern const struct ne_nl_ops ne_nl_default_ops;
+
 int ne_nl_sync_neigh(uint8_t family, int32_t if_index,
                      enum neighbor_interface_type type,
                      const struct hmap *neighbors,
-                     struct vector *learned_neighbors, bool *dump_failed);
+                     struct vector *learned_neighbors, bool *dump_failed,
+                     const struct ne_nl_ops *);
 
 bool ne_is_ovn_owned(const struct ne_nl_received_neigh *nd,
                      enum neighbor_interface_type type);

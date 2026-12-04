@@ -24,7 +24,7 @@ neighbor_exchange_run(const struct neighbor_exchange_ctx_in *ctx_in OVS_UNUSED,
 }
 
 bool
-neighbor_exchange_retry_due(void)
+neighbor_exchange_retry_due(long long int now OVS_UNUSED)
 {
     return false;
 }

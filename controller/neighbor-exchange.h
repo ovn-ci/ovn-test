@@ -23,10 +23,12 @@
 #define DEFAULT_VXLAN_PORT 4789
 
 struct unixctl_conn;
+struct ne_nl_ops;
 
 struct neighbor_exchange_ctx_in {
     /* Contains struct neighbor_interface_monitor pointers. */
     const struct vector *monitored_interfaces;
+    const struct ne_nl_ops *nl_ops;  /* NULL uses kernel Netlink. */
 };
 
 struct neighbor_exchange_ctx_out {
@@ -69,7 +71,7 @@ struct evpn_static_entry {
 
 void neighbor_exchange_run(const struct neighbor_exchange_ctx_in *,
                            struct neighbor_exchange_ctx_out *);
-bool neighbor_exchange_retry_due(void);
+bool neighbor_exchange_retry_due(long long int now);
 void neighbor_exchange_snapshots_clear(struct hmap *);
 void evpn_remote_vteps_clear(struct hmap *remote_vteps);
 void evpn_remote_vtep_list(struct unixctl_conn *, int argc,

@@ -295,19 +295,6 @@ tests_ovstest_SOURCES = \
 	northd/test-ipam.c
 
 if HAVE_NETLINK
-# Keep the calls that --wrap needs to redirect visible to the linker.
-# https://sourceware.org/pipermail/binutils-cvs/2022-May/058896.html
-tests_ovstest_CFLAGS = $(AM_CFLAGS)
-$(tests_ovstest_OBJECTS): private override CFLAGS += -fno-lto
-
-# Script Netlink operations and observe retry scheduling only in ovstest.
-tests_ovstest_LDFLAGS = $(AM_LDFLAGS) \
-	-Wl,--wrap=nl_dump_start \
-	-Wl,--wrap=nl_dump_next \
-	-Wl,--wrap=nl_dump_done \
-	-Wl,--wrap=nl_transact \
-	-Wl,--wrap=poll_timer_wait_until_at
-
 tests_ovstest_SOURCES += \
 	controller/host-if-monitor.c \
 	controller/host-if-monitor.h \

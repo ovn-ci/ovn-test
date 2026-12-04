@@ -65,7 +65,8 @@ struct ne_msg_handle_data {
 };
 
 static int ne_table_dump_one_ifindex(uint8_t family, int32_t if_index,
-                                      struct ne_msg_handle_data *);
+                                      struct ne_msg_handle_data *,
+                                      const struct ne_nl_ops *);
 static void handle_ne_msg(const struct ne_nl_received_neigh *,
                            struct ne_msg_handle_data *);
 
@@ -73,12 +74,14 @@ static int ne_table_parse__(struct ofpbuf *, size_t ofs,
                             const struct nlmsghdr *,
                             const struct ndmsg *,
                             struct ne_table_msg *);
-static int ne_nl_add_neigh(int32_t if_index, uint8_t family,
+static int ne_nl_add_neigh(const struct ne_nl_ops *,
+                           int32_t if_index, uint8_t family,
                            uint16_t state, uint8_t flags,
                            const struct eth_addr *,
                            const struct in6_addr *,
                            uint16_t port, uint16_t vlan);
-static int ne_nl_del_neigh(int32_t if_index, uint8_t family,
+static int ne_nl_del_neigh(const struct ne_nl_ops *,
+                           int32_t if_index, uint8_t family,
                            const struct eth_addr *,
                            const struct in6_addr *,
                            uint16_t port, uint16_t vlan);
@@ -97,8 +100,12 @@ int
 ne_nl_sync_neigh(uint8_t family, int32_t if_index,
                  enum neighbor_interface_type type,
                  const struct hmap *neighbors,
-                 struct vector *learned_neighbors, bool *dump_failed)
+                 struct vector *learned_neighbors, bool *dump_failed,
+                 const struct ne_nl_ops *ops)
 {
+    if (!ops) {
+        ops = &ne_nl_default_ops;
+    }
     struct hmapx neighbors_to_advertise =
         HMAPX_INITIALIZER(&neighbors_to_advertise);
     struct vector learned =
@@ -119,7 +126,7 @@ ne_nl_sync_neigh(uint8_t family, int32_t if_index,
         .neighbors = neighbors,
         .type = type,
     };
-    ret = ne_table_dump_one_ifindex(family, if_index, &data);
+    ret = ne_table_dump_one_ifindex(family, if_index, &data, ops);
     *dump_failed = ret != 0;
     if (ret) {
         VLOG_WARN_RL(&rl, "Neighbor dump failed for ifindex=%"PRId32
@@ -136,7 +143,7 @@ ne_nl_sync_neigh(uint8_t family, int32_t if_index,
     struct hmapx_node *hn;
     HMAPX_FOR_EACH (hn, &neighbors_to_advertise) {
         an = hn->data;
-        int err = ne_nl_add_neigh(if_index, family,
+        int err = ne_nl_add_neigh(ops, if_index, family,
                                   NUD_NOARP,        /* state = static */
                                   0,                /* flags */
                                   &an->lladdr, &an->addr,
@@ -161,7 +168,7 @@ ne_nl_sync_neigh(uint8_t family, int32_t if_index,
     /* Remove any stale neighbors from the system table. */
     struct ne_nl_received_neigh *ne;
     VECTOR_FOR_EACH_PTR (&stale_neighbors, ne) {
-        int err = ne_nl_del_neigh(ne->if_index, ne->family,
+        int err = ne_nl_del_neigh(ops, ne->if_index, ne->family,
                                   &ne->lladdr, &ne->addr,
                                   ne->port, ne->vlan);
         if (err) {
@@ -241,14 +248,87 @@ ne_is_valid_static_arp(struct ne_nl_received_neigh *ne)
 }
 
 static int
-ne_table_dump_one_ifindex(uint8_t address_family, int32_t if_index,
-                          struct ne_msg_handle_data *data)
+ne_nl_dump(const struct ofpbuf *request, ne_nl_dump_handler *handle,
+           void *aux, uint32_t *done_flags)
 {
     uint64_t reply_stub[NL_DUMP_BUFSIZE / 8];
-    struct ofpbuf request, reply, buf;
-    struct ndmsg *rq_msg;
+    struct ofpbuf reply, buf;
     struct nl_dump dump;
-    bool interrupted = false;
+
+    nl_dump_start(&dump, NETLINK_ROUTE, request);
+    ofpbuf_use_stub(&buf, reply_stub, sizeof reply_stub);
+    while (nl_dump_next(&dump, &reply, &buf)) {
+        handle(&reply, aux);
+    }
+    ofpbuf_uninit(&buf);
+    int error = nl_dump_done(&dump);
+    *done_flags = error ? 0 : dump.nl_flags;
+    return error;
+}
+
+static int
+ne_nl_transact(const struct ofpbuf *request)
+{
+    return nl_transact(NETLINK_ROUTE, request, NULL);
+}
+
+const struct ne_nl_ops ne_nl_default_ops = {
+    .dump = ne_nl_dump,
+    .transact = ne_nl_transact,
+};
+
+struct ne_dump_ctx {
+    uint8_t family;
+    int32_t if_index;
+    struct ne_msg_handle_data *data;
+    bool interrupted;
+};
+
+static void
+ne_handle_dump_record(struct ofpbuf *reply, void *aux)
+{
+    struct ne_dump_ctx *ctx = aux;
+    const struct nlmsghdr *nlmsghdr = ofpbuf_at(reply, 0, NLMSG_HDRLEN);
+    if (nlmsghdr && (nlmsghdr->nlmsg_flags & NLM_F_DUMP_INTR)) {
+        ctx->interrupted = true;
+    }
+    /* Keep draining the dump, but discard records after interruption. */
+    if (ctx->interrupted) {
+        return;
+    }
+
+    const struct ndmsg *nd = ofpbuf_at(reply, NLMSG_HDRLEN, sizeof *nd);
+    if (!nlmsghdr || !nd) {
+        VLOG_WARN_RL(&record_rl,
+                     "Skipping truncated neighbor dump record");
+        return;
+    }
+
+    /* Older kernels may return an unfiltered dump. */
+    if (!(nlmsghdr->nlmsg_flags & NLM_F_DUMP_FILTERED)
+        && (nd->ndm_family != ctx->family
+            || (ctx->if_index && nd->ndm_ifindex != ctx->if_index))) {
+        return;
+    }
+
+    struct ne_table_msg msg;
+    if (!ne_table_parse(reply, &msg)) {
+        VLOG_WARN_RL(&record_rl,
+                     "Skipping unsupported or malformed neighbor record "
+                     "for ifindex=%"PRId32" family=%u",
+                     nd->ndm_ifindex, nd->ndm_family);
+        return;
+    }
+    handle_ne_msg(&msg.nd, ctx->data);
+}
+
+static int
+ne_table_dump_one_ifindex(uint8_t address_family, int32_t if_index,
+                          struct ne_msg_handle_data *data,
+                          const struct ne_nl_ops *ops)
+{
+    struct ofpbuf request;
+    struct ndmsg *rq_msg;
 
     uint8_t request_stub[NETNL_REQ_BUFFER_SIZE];
     ofpbuf_use_stub(&request, request_stub, sizeof request_stub);
@@ -260,47 +340,15 @@ ne_table_dump_one_ifindex(uint8_t address_family, int32_t if_index,
         nl_msg_put_u32(&request, NDA_IFINDEX, if_index);
     }
 
-    nl_dump_start(&dump, NETLINK_ROUTE, &request);
+    struct ne_dump_ctx ctx = {
+        .family = address_family,
+        .if_index = if_index,
+        .data = data,
+    };
+    uint32_t done_flags = 0;
+    int error = ops->dump(&request, ne_handle_dump_record, &ctx, &done_flags);
     ofpbuf_uninit(&request);
-
-    ofpbuf_use_stub(&buf, reply_stub, sizeof reply_stub);
-    while (nl_dump_next(&dump, &reply, &buf)) {
-        const struct nlmsghdr *nlmsghdr = ofpbuf_at(&reply, 0, NLMSG_HDRLEN);
-        if (nlmsghdr && (nlmsghdr->nlmsg_flags & NLM_F_DUMP_INTR)) {
-            interrupted = true;
-        }
-        /* Drain this buffer too.  It may already contain NLMSG_DONE. */
-        if (interrupted) {
-            continue;
-        }
-
-        const struct ndmsg *nd = ofpbuf_at(&reply, NLMSG_HDRLEN, sizeof *nd);
-        if (!nlmsghdr || !nd) {
-            VLOG_WARN_RL(&record_rl,
-                         "Skipping truncated neighbor dump record");
-            continue;
-        }
-
-        /* Older kernels may return an unfiltered dump. */
-        if (!(nlmsghdr->nlmsg_flags & NLM_F_DUMP_FILTERED)
-            && (nd->ndm_family != address_family
-                || (if_index && nd->ndm_ifindex != if_index))) {
-            continue;
-        }
-
-        struct ne_table_msg msg;
-        if (!ne_table_parse(&reply, &msg)) {
-            VLOG_WARN_RL(&record_rl,
-                         "Skipping unsupported or malformed neighbor record "
-                         "for ifindex=%"PRId32" family=%u",
-                         nd->ndm_ifindex, nd->ndm_family);
-            continue;
-        }
-        handle_ne_msg(&msg.nd, data);
-    }
-    ofpbuf_uninit(&buf);
-    int error = nl_dump_done(&dump);
-    if (!error && (interrupted || (dump.nl_flags & NLM_F_DUMP_INTR))) {
+    if (!error && (ctx.interrupted || (done_flags & NLM_F_DUMP_INTR))) {
         error = EINTR;
     }
     return error;
@@ -450,7 +498,7 @@ handle_ne_msg(const struct ne_nl_received_neigh *nd,
 }
 
 static int
-ne_nl_add_neigh(int32_t if_index, uint8_t family,
+ne_nl_add_neigh(const struct ne_nl_ops *ops, int32_t if_index, uint8_t family,
                 uint16_t state, uint8_t flags,
                 const struct eth_addr *lladdr,
                 const struct in6_addr *addr,
@@ -502,14 +550,14 @@ ne_nl_add_neigh(int32_t if_index, uint8_t family,
         ds_destroy(&msg);
     }
 
-    int err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    int err = ops->transact(&request);
 
     ofpbuf_uninit(&request);
     return err;
 }
 
 static int
-ne_nl_del_neigh(int32_t if_index, uint8_t family,
+ne_nl_del_neigh(const struct ne_nl_ops *ops, int32_t if_index, uint8_t family,
                 const struct eth_addr *lladdr,
                 const struct in6_addr *addr,
                 uint16_t port, uint16_t vlan)
@@ -558,7 +606,7 @@ ne_nl_del_neigh(int32_t if_index, uint8_t family,
         ds_destroy(&msg);
     }
 
-    int err = nl_transact(NETLINK_ROUTE, &request, NULL);
+    int err = ops->transact(&request);
 
     ofpbuf_uninit(&request);
     return err;

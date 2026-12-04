@@ -137,7 +137,8 @@ neighbor_exchange_run(const struct neighbor_exchange_ctx_in *n_ctx_in,
         bool dump_failed;
         int error = ne_nl_sync_neigh(nim->family, link.if_index, nim->type,
                                     &nim->announced_neighbors,
-                                    &received_neighbors, &dump_failed);
+                                    &received_neighbors, &dump_failed,
+                                    n_ctx_in->nl_ops);
         retry |= error != 0;
 
         struct neighbor_snapshot *snapshot =
@@ -215,12 +216,12 @@ neighbor_exchange_run(const struct neighbor_exchange_ctx_in *n_ctx_in,
 }
 
 bool
-neighbor_exchange_retry_due(void)
+neighbor_exchange_retry_due(long long int now)
 {
     if (!neighbor_exchange_retry_at) {
         return false;
     }
-    if (time_msec() >= neighbor_exchange_retry_at) {
+    if (now >= neighbor_exchange_retry_at) {
         return true;
     }
     poll_timer_wait_until(neighbor_exchange_retry_at);

@@ -15,6 +15,7 @@
 
 #include <config.h>
 #include <errno.h>
+#include <limits.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/resource.h>
@@ -38,110 +39,62 @@
 #include "controller/route.h"
 #include "controller/route-exchange-netlink.h"
 
-/* Script the dump transport and neighbor transactions.  The normal
- * ovstest commands delegate to the real Netlink functions.  Production
- * binaries do not use these linker wrappers. */
+/* Script the neighbor dump and writes for one interface, with optional
+ * kernel Netlink access for a second interface. */
 static struct {
-    bool active;
-    bool started;
-    bool current;
+    bool current;               /* Whether the current dump is scripted. */
+    bool dumped;
     int32_t if_index;
-    bool finished;
+    uint32_t live_if_index;     /* Zero disables kernel Netlink access. */
     struct ofpbuf messages[4];
-    uint16_t request_type;
-    uint16_t done_flags;
+    uint32_t done_flags;
     size_t n_messages;
-    size_t next;
     int error;
     int transact_error;
     unsigned int adds;
     unsigned int deletes;
 } nl_script;
 
-static _Thread_local long long int poll_wakeup_at;
-
-void __real_poll_timer_wait_until_at(long long int, const char *);
-void __wrap_poll_timer_wait_until_at(long long int, const char *);
-
-void
-__wrap_poll_timer_wait_until_at(long long int when, const char *where)
+static int
+scripted_neighbor_dump(const struct ofpbuf *request,
+                       ne_nl_dump_handler *handle, void *aux,
+                       uint32_t *done_flags)
 {
-    poll_wakeup_at = when;
-    __real_poll_timer_wait_until_at(when, where);
-}
-
-void __real_nl_dump_start(struct nl_dump *, int, const struct ofpbuf *);
-bool __real_nl_dump_next(struct nl_dump *, struct ofpbuf *, struct ofpbuf *);
-int __real_nl_dump_done(struct nl_dump *);
-int __real_nl_transact(int, const struct ofpbuf *, struct ofpbuf **);
-void __wrap_nl_dump_start(struct nl_dump *, int, const struct ofpbuf *);
-bool __wrap_nl_dump_next(struct nl_dump *, struct ofpbuf *, struct ofpbuf *);
-int __wrap_nl_dump_done(struct nl_dump *);
-int __wrap_nl_transact(int, const struct ofpbuf *, struct ofpbuf **);
-
-void
-__wrap_nl_dump_start(struct nl_dump *dump, int protocol,
-                     const struct ofpbuf *request)
-{
-    nl_script.current = nl_script.active;
-    if (nl_script.current && nl_script.if_index) {
-        const struct nlattr *attr = nl_attr_find(
-            request, NLMSG_HDRLEN + sizeof(struct ndmsg), NDA_IFINDEX);
-        nl_script.current = attr && (nl_attr_get_u32(attr)
-                                     == (uint32_t) nl_script.if_index);
-    }
+    const struct nlattr *attr = nl_attr_find(
+        request, NLMSG_HDRLEN + sizeof(struct ndmsg), NDA_IFINDEX);
+    ovs_assert(attr);
+    uint32_t if_index = nl_attr_get_u32(attr);
+    ovs_assert(if_index);
+    nl_script.current = if_index == (uint32_t) nl_script.if_index;
     if (!nl_script.current) {
-        __real_nl_dump_start(dump, protocol, request);
-        return;
+        ovs_assert(if_index == nl_script.live_if_index);
+        return ne_nl_default_ops.dump(request, handle, aux, done_flags);
     }
-    ovs_assert(protocol == NETLINK_ROUTE);
-    uint16_t type = nl_script.request_type ? nl_script.request_type
-                                           : RTM_GETNEIGH;
-    ovs_assert(nl_msg_nlmsghdr(request)->nlmsg_type == type);
-    dump->nl_flags = 0;
-    ovs_assert(!nl_script.started);
-    nl_script.started = true;
-}
 
-bool
-__wrap_nl_dump_next(struct nl_dump *dump, struct ofpbuf *reply,
-                    struct ofpbuf *buf)
-{
-    if (!nl_script.current) {
-        return __real_nl_dump_next(dump, reply, buf);
+    ovs_assert(nl_msg_nlmsghdr(request)->nlmsg_type == RTM_GETNEIGH);
+    ovs_assert(!nl_script.dumped);
+    for (size_t i = 0; i < nl_script.n_messages; i++) {
+        struct ofpbuf reply = nl_script.messages[i];
+        handle(&reply, aux);
     }
-    ovs_assert(nl_script.started && !nl_script.finished);
-    if (nl_script.next == nl_script.n_messages) {
-        return false;
-    }
-    *reply = nl_script.messages[nl_script.next++];
-    return true;
-}
-
-int
-__wrap_nl_dump_done(struct nl_dump *dump)
-{
-    if (!nl_script.current) {
-        return __real_nl_dump_done(dump);
-    }
-    ovs_assert(nl_script.started && !nl_script.finished);
-    nl_script.finished = true;
-    dump->nl_flags = nl_script.done_flags;
+    nl_script.dumped = true;
+    *done_flags = nl_script.done_flags;
     return nl_script.error;
 }
 
-int
-__wrap_nl_transact(int protocol, const struct ofpbuf *request,
-                   struct ofpbuf **reply)
+static int
+scripted_neighbor_transact(const struct ofpbuf *request)
 {
-    if (!nl_script.current) {
-        return __real_nl_transact(protocol, request, reply);
-    }
-    ovs_assert(protocol == NETLINK_ROUTE && !reply);
     const struct ndmsg *nd = ofpbuf_at(request, NLMSG_HDRLEN, sizeof *nd);
-    ovs_assert(nd && nd->ndm_family == AF_INET);
-    ovs_assert(nd->ndm_ifindex == (nl_script.if_index ? nl_script.if_index
-                                                     : 42));
+    ovs_assert(nd);
+    if (!nl_script.current) {
+        ovs_assert(nl_script.live_if_index
+                   && (uint32_t) nd->ndm_ifindex == nl_script.live_if_index);
+        return ne_nl_default_ops.transact(request);
+    }
+
+    ovs_assert(nd->ndm_ifindex == nl_script.if_index);
+    ovs_assert(nl_script.dumped && nd->ndm_family == AF_INET);
     switch (nl_msg_nlmsghdr(request)->nlmsg_type) {
     case RTM_NEWNEIGH:
         nl_script.adds++;
@@ -154,6 +107,11 @@ __wrap_nl_transact(int protocol, const struct ofpbuf *request,
     }
     return nl_script.transact_error;
 }
+
+static const struct ne_nl_ops scripted_neighbor_ops = {
+    .dump = scripted_neighbor_dump,
+    .transact = scripted_neighbor_transact,
+};
 
 static struct ofpbuf *
 neighbor_dump_message(void)
@@ -224,7 +182,7 @@ test_neighbor_dump_script(struct ovs_cmdl_context *ctx)
     vector_push(&learned, &sentinel);
 
     memset(&nl_script, 0, sizeof nl_script);
-    nl_script.active = true;
+    nl_script.if_index = 42;
     /* A learned row and an obsolete OVN-owned row precede the fault.  A
      * successful sync must publish the former, add the desired row and
      * delete the latter; a failed dump must do none of those operations. */
@@ -254,10 +212,9 @@ test_neighbor_dump_script(struct ovs_cmdl_context *ctx)
 
     bool dump_failed;
     int error = ne_nl_sync_neigh(AF_INET, 42, NEIGH_IFACE_UNSPECIFIED,
-                                 &neighbors, &learned, &dump_failed);
-    ovs_assert(nl_script.started && nl_script.finished);
-    ovs_assert(nl_script.next == nl_script.n_messages);
-    nl_script.active = false;
+                                 &neighbors, &learned, &dump_failed,
+                                 &scripted_neighbor_ops);
+    ovs_assert(nl_script.dumped);
     bool success = !(late_error || interrupted || record_interrupted
                      || both_errors);
     ovs_assert(error == (success ? nl_script.transact_error : EINTR));
@@ -284,14 +241,14 @@ test_neighbor_dump_script(struct ovs_cmdl_context *ctx)
 }
 
 static void
-neighbor_script_reset(int32_t if_index, int error)
+neighbor_script_reset(int32_t if_index, uint32_t live_if_index, int error)
 {
     for (size_t i = 0; i < nl_script.n_messages; i++) {
         ofpbuf_uninit(&nl_script.messages[i]);
     }
     memset(&nl_script, 0, sizeof nl_script);
-    nl_script.active = if_index != 0;
     nl_script.if_index = if_index;
+    nl_script.live_if_index = live_if_index;
     nl_script.error = error;
 }
 
@@ -309,6 +266,46 @@ has_static_arp(const struct hmap *arps, uint32_t vni, uint8_t last)
         }
     }
     return false;
+}
+
+/* Check the scheduled delay against the times bracketing the sync. */
+static void
+check_neighbor_retry(long long int before, long long int after)
+{
+    ovs_assert(!neighbor_exchange_retry_due(before + 999));
+    ovs_assert(neighbor_exchange_retry_due(after + 1000));
+}
+
+static void
+wait_for_initial_neighbor_retry(void)
+{
+    /* Do not call neighbor_exchange_retry_due() before polling.  The retry
+     * timer must have been registered by neighbor_exchange_run(). */
+    long long int deadline = time_msec() + 3000;
+    poll_timer_wait_until(deadline);
+    poll_block();
+    long long int now = time_msec();
+    ovs_assert(now < deadline);
+    ovs_assert(neighbor_exchange_retry_due(now));
+}
+
+static void
+wait_for_neighbor_retry_rearm(void)
+{
+    /* Clear the timer already registered by neighbor_exchange_run(). */
+    poll_immediate_wake();
+    poll_block();
+
+    /* The next wakeup must come from neighbor_exchange_retry_due(). */
+    ovs_assert(!neighbor_exchange_retry_due(time_msec()));
+    long long int deadline = time_msec() + 3000;
+    do {
+        poll_timer_wait_until(deadline);
+        poll_block();
+    } while (!neighbor_exchange_retry_due(time_msec())
+             && time_msec() < deadline);
+    ovs_assert(time_msec() < deadline);
+    ovs_assert(neighbor_exchange_retry_due(time_msec()));
 }
 
 static void
@@ -355,6 +352,7 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
     struct vector watches = VECTOR_EMPTY_INITIALIZER(int32_t);
     const struct neighbor_exchange_ctx_in input = {
         .monitored_interfaces = &interfaces,
+        .nl_ops = &scripted_neighbor_ops,
     };
     struct neighbor_exchange_ctx_out output = {
         .neighbor_table_watches = &watches,
@@ -367,37 +365,29 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
     int32_t if_index = if_nametoindex(first.if_name);
     ovs_assert(if_index);
     if (check_retry) {
-        neighbor_script_reset(if_index, EIO);
+        neighbor_script_reset(if_index, 0, EIO);
 
         long long int now = time_msec();
-        poll_wakeup_at = 0;
         neighbor_exchange_run(&input, &output);
-        ovs_assert(nl_script.started && nl_script.finished);
-        long long int retry_at = poll_wakeup_at;
-        ovs_assert(retry_at >= now + 1000 && retry_at <= time_msec() + 1000);
-        poll_wakeup_at = 0;
-        ovs_assert(!neighbor_exchange_retry_due());
-        ovs_assert(poll_wakeup_at == retry_at);
-        long long int deadline = time_msec() + 3000;
-        while (!neighbor_exchange_retry_due() && time_msec() < deadline) {
-            poll_timer_wait_until(deadline);
-            poll_block();
-        }
-        ovs_assert(neighbor_exchange_retry_due());
+        ovs_assert(nl_script.dumped);
+        check_neighbor_retry(now, time_msec());
+        wait_for_neighbor_retry_rearm();
 
-        neighbor_script_reset(if_index, 0);
+        neighbor_script_reset(if_index, 0, 0);
         neighbor_exchange_run(&input, &output);
-        ovs_assert(nl_script.started && nl_script.finished);
-        ovs_assert(!neighbor_exchange_retry_due());
+        ovs_assert(nl_script.dumped);
+        ovs_assert(!neighbor_exchange_retry_due(LLONG_MAX));
         goto cleanup;
     }
 
     /* The second interface uses the real Netlink transport. */
-    neighbor_script_reset(if_index, 0);
+    uint32_t live_if_index = if_nametoindex(second.if_name);
+    ovs_assert(live_if_index);
+    neighbor_script_reset(if_index, live_if_index, 0);
     neighbor_dump_add(AF_INET, if_index, NUD_NOARP, NTF_EXT_LEARNED, 0,
                       ETH_ADDR_LEN, 1);
     neighbor_exchange_run(&input, &output);
-    ovs_assert(nl_script.started && nl_script.finished);
+    ovs_assert(nl_script.dumped);
     ovs_assert(hmap_count(&arps) == 2
                && has_static_arp(&arps, 101, 1)
                && has_static_arp(&arps, 102, 2));
@@ -407,11 +397,11 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
         ovs_assert(!system("ip link set dump-br1 name dump-renamed"));
         ovs_assert(if_nametoindex("dump-renamed") == (uint32_t) if_index);
         bool changed = host_if_monitor_run();
-        neighbor_script_reset(if_index, EIO);
+        neighbor_script_reset(if_index, live_if_index, EIO);
         neighbor_exchange_run(&input, &output);
         ovs_assert(hmap_count(&arps) == 1
                    && has_static_arp(&arps, 102, 2));
-        ovs_assert(changed && !nl_script.started
+        ovs_assert(changed && !nl_script.dumped
                    && vector_len(&watches) == 1);
         goto cleanup;
     }
@@ -425,16 +415,16 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
 
     if (write_error) {
         /* A successful dump replaces the cache even when a delete fails. */
-        neighbor_script_reset(if_index, 0);
+        neighbor_script_reset(if_index, live_if_index, 0);
         nl_script.transact_error = EIO;
         neighbor_dump_add(AF_INET, if_index, NUD_NOARP, NTF_EXT_LEARNED, 0,
                           ETH_ADDR_LEN, 3);
         neighbor_dump_add(AF_INET, if_index, NUD_NOARP, 0, 0, ETH_ADDR_LEN, 4);
-        poll_wakeup_at = 0;
+        long long int now = time_msec();
         neighbor_exchange_run(&input, &output);
-        ovs_assert(nl_script.started && nl_script.finished);
+        ovs_assert(nl_script.dumped);
         ovs_assert(nl_script.deletes == 1 && !nl_script.adds);
-        ovs_assert(poll_wakeup_at > 0 && !neighbor_exchange_retry_due());
+        check_neighbor_retry(now, time_msec());
         ovs_assert(hmap_count(&arps) == 2
                    && has_static_arp(&arps, 101, 3)
                    && has_static_arp(&arps, 102, 2));
@@ -443,11 +433,11 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
     /* The healthy interface still refreshes.  The partial dump must not
      * publish its observation or write to the kernel. */
     second.vni = 104;
-    neighbor_script_reset(if_index, EIO);
+    neighbor_script_reset(if_index, live_if_index, EIO);
     neighbor_dump_add(AF_INET, if_index, NUD_NOARP, NTF_EXT_LEARNED, 0,
                       ETH_ADDR_LEN, 5);
     neighbor_exchange_run(&input, &output);
-    ovs_assert(nl_script.started && nl_script.finished);
+    ovs_assert(nl_script.dumped);
     ovs_assert(!nl_script.deletes && !nl_script.adds);
     ovs_assert(hmap_count(&arps) == (replace_link ? 1 : 2)
                && has_static_arp(&arps, 104, 2));
@@ -458,30 +448,30 @@ test_neighbor_exchange_snapshot(struct ovs_cmdl_context *ctx)
 
     /* Scope changes discard the old snapshot even during failure. */
     first.vni = 103;
-    neighbor_script_reset(if_index, EIO);
+    neighbor_script_reset(if_index, live_if_index, EIO);
     neighbor_exchange_run(&input, &output);
-    ovs_assert(nl_script.started && nl_script.finished);
+    ovs_assert(nl_script.dumped);
     ovs_assert(hmap_count(&arps) == 1
                && has_static_arp(&arps, 104, 2));
 
     /* Recovery publishes fresh data.  A complete empty dump withdraws it. */
     first.vni = 101;
-    neighbor_script_reset(if_index, 0);
+    neighbor_script_reset(if_index, live_if_index, 0);
     neighbor_dump_add(AF_INET, if_index, NUD_NOARP, NTF_EXT_LEARNED, 0,
                       ETH_ADDR_LEN, 3);
     neighbor_exchange_run(&input, &output);
     ovs_assert(hmap_count(&arps) == 2
                && has_static_arp(&arps, 101, 3)
                && has_static_arp(&arps, 104, 2));
-    neighbor_script_reset(if_index, 0);
+    neighbor_script_reset(if_index, live_if_index, 0);
     neighbor_exchange_run(&input, &output);
-    ovs_assert(nl_script.started && nl_script.finished);
+    ovs_assert(nl_script.dumped);
     ovs_assert(hmap_count(&arps) == 1
                && has_static_arp(&arps, 104, 2));
-    ovs_assert(!neighbor_exchange_retry_due());
+    ovs_assert(!neighbor_exchange_retry_due(LLONG_MAX));
 
 cleanup:
-    neighbor_script_reset(0, 0);
+    neighbor_script_reset(0, 0, 0);
     vector_clear(&interfaces);
     neighbor_exchange_run(&input, &output);
     ovs_assert(hmap_is_empty(&snapshots) && vector_is_empty(&watches));
@@ -514,7 +504,7 @@ test_neighbor_sync_error(struct ovs_cmdl_context *ctx OVS_UNUSED)
     ovs_assert(!setrlimit(RLIMIT_NOFILE, &limited));
     bool dump_failed;
     int error = ne_nl_sync_neigh(AF_INET, 0, NEIGH_IFACE_UNSPECIFIED,
-                                 &neighbors, &learned, &dump_failed);
+                                 &neighbors, &learned, &dump_failed, NULL);
     ovs_assert(!setrlimit(RLIMIT_NOFILE, &original));
 
     ovs_assert(error == EMFILE && dump_failed);
@@ -552,6 +542,7 @@ test_neighbor_exchange_retry(struct ovs_cmdl_context *ctx OVS_UNUSED)
     struct vector watches = VECTOR_EMPTY_INITIALIZER(int32_t);
     const struct neighbor_exchange_ctx_in input = {
         .monitored_interfaces = &interfaces,
+        .nl_ops = &scripted_neighbor_ops,
     };
     struct neighbor_exchange_ctx_out output = {
         .neighbor_table_watches = &watches,
@@ -561,50 +552,30 @@ test_neighbor_exchange_retry(struct ovs_cmdl_context *ctx OVS_UNUSED)
         .remote_vteps = &vteps,
     };
 
-    nl_script.active = true;
-    nl_script.if_index = if_index;
+    neighbor_script_reset(if_index, 0, 0);
     nl_script.transact_error = EIO;
     neighbor_dump_add(AF_INET, if_index, NUD_NOARP, 0, 0, ETH_ADDR_LEN, 2);
     long long int now = time_msec();
-    poll_wakeup_at = 0;
-    nl_script.started = nl_script.finished = false;
-    nl_script.next = 0;
     neighbor_exchange_run(&input, &output);
-    long long int retry_at = poll_wakeup_at;
-    ovs_assert(retry_at >= now + 1000 && retry_at <= time_msec() + 1000);
+    long long int after = time_msec();
     ovs_assert(nl_script.adds == 1 && nl_script.deletes == 1);
-    poll_wakeup_at = 0;
-    ovs_assert(!neighbor_exchange_retry_due());
-    ovs_assert(poll_wakeup_at == retry_at);
-    long long int deadline = time_msec() + 3000;
-    while (!neighbor_exchange_retry_due() && time_msec() < deadline) {
-        poll_timer_wait_until(deadline);
-        poll_block();
-    }
-    ovs_assert(neighbor_exchange_retry_due());
+    wait_for_initial_neighbor_retry();
+    check_neighbor_retry(now, after);
 
     /* A persistent write error must schedule another bounded retry. */
     now = time_msec();
-    poll_wakeup_at = 0;
-    nl_script.started = nl_script.finished = false;
-    nl_script.next = 0;
+    nl_script.dumped = false;
     neighbor_exchange_run(&input, &output);
-    retry_at = poll_wakeup_at;
-    ovs_assert(retry_at >= now + 1000 && retry_at <= time_msec() + 1000);
     ovs_assert(nl_script.adds == 2 && nl_script.deletes == 2);
-    poll_wakeup_at = 0;
-    ovs_assert(!neighbor_exchange_retry_due());
-    ovs_assert(poll_wakeup_at == retry_at);
+    check_neighbor_retry(now, time_msec());
 
     /* Another engine input may run synchronization before the deadline. */
     nl_script.transact_error = 0;
-    nl_script.started = nl_script.finished = false;
-    nl_script.next = 0;
+    nl_script.dumped = false;
     neighbor_exchange_run(&input, &output);
     ovs_assert(nl_script.adds == 3 && nl_script.deletes == 3);
-    ovs_assert(!neighbor_exchange_retry_due());
-    nl_script.active = false;
-    ofpbuf_uninit(&nl_script.messages[0]);
+    ovs_assert(!neighbor_exchange_retry_due(LLONG_MAX));
+    neighbor_script_reset(0, 0, 0);
     vector_destroy(&interfaces);
     vector_destroy(&watches);
     hmap_remove(&mon.announced_neighbors, &desired.node);
@@ -681,7 +652,7 @@ test_neighbor_sync(struct ovs_cmdl_context *ctx)
     bool dump_failed;
     ovs_assert(ne_nl_sync_neigh(family, if_index, NEIGH_IFACE_UNSPECIFIED,
                                 &neighbors_to_add, &received_neighbors,
-                                &dump_failed) == 0);
+                                &dump_failed, NULL) == 0);
 
     struct ne_nl_received_neigh *ne;
     VECTOR_FOR_EACH_PTR (&received_neighbors, ne) {
