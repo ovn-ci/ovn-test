@@ -3373,6 +3373,63 @@ OVS_WAIT_UNTIL([grep -q 'tcp:127.0.0.1:1235: connected' hv1/ovn-controller.log])
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 
+AT_SETUP([ovn-controller - br-int primary controller])
+AT_KEYWORDS([ovn])
+ovn_start
+
+net_add n1
+sim_add hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.20
+ovs-vsctl -- add-port br-int vif1 -- \
+    set interface vif1 external-ids:iface-id=vif1
+
+# Configure a primary controller on br-int, the way a CMS would, and
+# point ovn-controller at it with a short inactivity probe interval.
+check_uuid ovs-vsctl --id=@c create controller target='"ptcp:1236"' type=primary \
+    -- set bridge br-int controller=@c
+check ovs-vsctl -- \
+    set open . external-ids:ovn-bridge-remote="tcp:127.0.0.1:1236" -- \
+    set open . external-ids:ovn-bridge-remote-probe-interval=1000
+
+OVS_WAIT_UNTIL([test $(grep -c 'connecting to switch: "tcp:127.0.0.1:1236"' hv1/ovn-controller.log) = 4])
+OVS_WAIT_UNTIL([grep -q 'tcp:127.0.0.1:1236: connected' hv1/ovn-controller.log])
+
+AT_CHECK([ovs-vsctl --column type --bare list controller], [0], [dnl
+primary
+])
+dnl Note: ovs-vswitchd reports is_connected=false for passive (ptcp:)
+dnl controller targets, so connection liveness is verified through the
+dnl ovn-controller logs and the programmed flows below.
+
+# Verify that flows are programmed through the primary connection.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 vif1
+check ovn-nbctl lsp-set-addresses vif1 "00:00:00:00:00:01 192.168.0.10 1000::10"
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+AT_CHECK([as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_CT_ZONE_LOOKUP | \
+          grep -q 'priority=100,reg14=0x1'])
+
+# Verify the configured probe interval: with ovs-vswitchd frozen the
+# connection must be dropped by an inactivity probe and re-established
+# once it resumes.  rconn clamps the interval to a 5 second minimum,
+# so the 1000 ms configured value surfaces as a probe timeout after
+# 5 seconds.
+n_conn=$(grep -c 'tcp:127.0.0.1:1236: connected' hv1/ovn-controller.log)
+sleep_ovs hv1
+OVS_WAIT_UNTIL([grep -q 'no response to inactivity probe after 5 seconds, disconnecting' \
+                hv1/ovn-controller.log])
+wake_up_ovs hv1
+
+OVS_WAIT_UNTIL([test "$(grep -c 'tcp:127.0.0.1:1236: connected' hv1/ovn-controller.log)" -gt $n_conn])
+check ovn-nbctl --wait=hv sync
+
+OVN_CLEANUP([hv1
+/no response to inactivity probe after .* seconds, disconnecting/d])
+AT_CLEANUP
+
 AT_SETUP([ovn-controller - br-int flow table prefixes])
 AT_KEYWORDS([ovn-controller prefixes])
 ovn_start
