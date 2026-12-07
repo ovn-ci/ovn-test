@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 /* library headers */
+#include "lib/hmapx.h"
 #include "lib/sset.h"
 #include "lib/util.h"
 
@@ -297,7 +298,9 @@ set_mirror_iface_options(struct ovsrec_interface *iface,
         smap_add(&options, "erspan_idx", key);
         smap_add(&options, "erspan_ver", "1");
     }
-    ovsrec_interface_set_options(iface, &options);
+    if (!smap_equal(&iface->options, &options)) {
+        ovsrec_interface_set_options(iface, &options);
+    }
 
     free(key);
     smap_destroy(&options);
@@ -464,13 +467,41 @@ create_ovs_mirror(struct ovn_mirror *m, struct ovsdb_idl_txn *ovs_idl_txn,
     ovsrec_bridge_update_mirrors_addvalue(br_int, m->ovs_mirror);
 }
 
+/* Returns true if 'ports' and 'cur_ports' hold the same set of ports. */
+static bool
+mirror_port_sets_equal(struct ovsrec_port **ports, size_t n_ports,
+                       struct ovsrec_port **cur_ports, size_t n_cur_ports)
+{
+    if (n_ports != n_cur_ports) {
+        return false;
+    }
+
+    struct hmapx cur_set = HMAPX_INITIALIZER(&cur_set);
+    for (size_t i = 0; i < n_cur_ports; i++) {
+        hmapx_add(&cur_set, cur_ports[i]);
+    }
+
+    bool equal = true;
+    for (size_t i = 0; i < n_ports; i++) {
+        if (!hmapx_contains(&cur_set, ports[i])) {
+            equal = false;
+            break;
+        }
+    }
+
+    hmapx_destroy(&cur_set);
+    return equal;
+}
+
 static void
 sync_ovs_mirror_ports(struct ovn_mirror *m, const struct ovsrec_bridge *br_int)
 {
     struct local_binding *lbinding;
 
     if (vector_is_empty(&m->mirror_src_lports)) {
-        ovsrec_mirror_set_select_src_port(m->ovs_mirror, NULL, 0);
+        if (m->ovs_mirror->n_select_src_port) {
+            ovsrec_mirror_set_select_src_port(m->ovs_mirror, NULL, 0);
+        }
     } else {
         size_t n_lports = vector_len(&m->mirror_src_lports);
         struct ovsrec_port **ovs_ports = xmalloc(sizeof *ovs_ports * n_lports);
@@ -483,12 +514,19 @@ sync_ovs_mirror_ports(struct ovn_mirror *m, const struct ovsrec_bridge *br_int)
             ovs_ports[i++] = (struct ovsrec_port *) p;
         }
 
-        ovsrec_mirror_set_select_src_port(m->ovs_mirror, ovs_ports, n_lports);
+        if (!mirror_port_sets_equal(ovs_ports, n_lports,
+                                    m->ovs_mirror->select_src_port,
+                                    m->ovs_mirror->n_select_src_port)) {
+            ovsrec_mirror_set_select_src_port(m->ovs_mirror, ovs_ports,
+                                              n_lports);
+        }
         free(ovs_ports);
     }
 
     if (vector_is_empty(&m->mirror_dst_lports)) {
-        ovsrec_mirror_set_select_dst_port(m->ovs_mirror, NULL, 0);
+        if (m->ovs_mirror->n_select_dst_port) {
+            ovsrec_mirror_set_select_dst_port(m->ovs_mirror, NULL, 0);
+        }
     } else {
         size_t n_lports = vector_len(&m->mirror_dst_lports);
         struct ovsrec_port **ovs_ports = xmalloc(sizeof *ovs_ports * n_lports);
@@ -501,7 +539,12 @@ sync_ovs_mirror_ports(struct ovn_mirror *m, const struct ovsrec_bridge *br_int)
             ovs_ports[i++] = (struct ovsrec_port *) p;
         }
 
-        ovsrec_mirror_set_select_dst_port(m->ovs_mirror, ovs_ports, n_lports);
+        if (!mirror_port_sets_equal(ovs_ports, n_lports,
+                                    m->ovs_mirror->select_dst_port,
+                                    m->ovs_mirror->n_select_dst_port)) {
+            ovsrec_mirror_set_select_dst_port(m->ovs_mirror, ovs_ports,
+                                              n_lports);
+        }
         free(ovs_ports);
     }
 }

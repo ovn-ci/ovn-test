@@ -342,7 +342,9 @@ ct_zones_commit(const struct ovsrec_bridge *br_int,
                 ovsrec_datapath_update_ct_zones_setkey(ovs_dp, ct_zone->zone,
                                                        ovs_zone);
             }
-            ovsrec_ct_zone_set_limit(ovs_zone, &ct_zone->limit, 1);
+            if (!ovs_zone->n_limit || *ovs_zone->limit != ct_zone->limit) {
+                ovsrec_ct_zone_set_limit(ovs_zone, &ct_zone->limit, 1);
+            }
         }
 
         ctzpe->state = CT_ZONE_DB_SENT;
@@ -510,13 +512,12 @@ ct_zone_add(struct ct_zone_ctx *ctx, const char *name, uint16_t zone,
     struct ct_zone *ct_zone = shash_find_data(&ctx->current, name);
     if (!ct_zone) {
         ct_zone = xmalloc(sizeof *ct_zone);
+        *ct_zone = (struct ct_zone) {
+            .limit = -1,
+        };
         shash_add(&ctx->current, name, ct_zone);
     }
-
-    *ct_zone = (struct ct_zone) {
-        .zone = zone,
-        .limit = -1,
-    };
+    ct_zone->zone = zone;
 
     if (set_pending) {
         ct_zone_add_pending(&ctx->pending, CT_ZONE_OF_QUEUED,
