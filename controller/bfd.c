@@ -180,7 +180,12 @@ bfd_calculate_chassis(
     }
 }
 
-void
+/* Enables or disables BFD on the tunnel interfaces of 'br_int', as required
+ * by 'bfd_chassis'.
+ *
+ * Returns true if nothing was written to the OVS database, false if a change
+ * was staged and therefore ovs-vswitchd still has to apply it. */
+bool
 bfd_run(const struct ovsrec_interface_table *interface_table,
         const struct ovsrec_bridge *br_int,
         const struct sset *bfd_chassis,
@@ -189,7 +194,7 @@ bfd_run(const struct ovsrec_interface_table *interface_table,
         const struct ovsrec_open_vswitch_table *ovs_table)
 {
     if (!chassis_rec) {
-        return;
+        return true;
     }
 
     /* Identify tunnels ports(connected to remote chassis id) to enable bfd */
@@ -249,6 +254,8 @@ bfd_run(const struct ovsrec_interface_table *interface_table,
         smap_add(&bfd, "check_tnl_key", "true");
     }
 
+    bool bfd_synced = true;
+
     /* Enable or disable bfd */
     const struct ovsrec_interface *iface;
     OVSREC_INTERFACE_TABLE_FOR_EACH (iface, interface_table) {
@@ -263,6 +270,7 @@ bfd_run(const struct ovsrec_interface_table *interface_table,
                     ovsrec_interface_verify_bfd(iface);
                     ovsrec_interface_set_bfd(iface, &bfd);
                     VLOG_INFO("Enabled BFD on interface %s", iface->name);
+                    bfd_synced = false;
                 }
             } else {
                 /* We need to disable BFD for this interface if it was enabled
@@ -271,6 +279,7 @@ bfd_run(const struct ovsrec_interface_table *interface_table,
                     ovsrec_interface_verify_bfd(iface);
                     ovsrec_interface_set_bfd(iface, NULL);
                     VLOG_INFO("Disabled BFD on interface %s", iface->name);
+                    bfd_synced = false;
                 }
             }
         }
@@ -279,4 +288,5 @@ bfd_run(const struct ovsrec_interface_table *interface_table,
     smap_destroy(&bfd);
     sset_destroy(&tunnels);
     sset_destroy(&bfd_ifaces);
+    return bfd_synced;
 }

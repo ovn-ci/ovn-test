@@ -25,7 +25,7 @@ struct shash;
 void mirror_register_ovs_idl(struct ovsdb_idl *);
 void mirror_init(void);
 void mirror_destroy(void);
-void mirror_run(struct ovsdb_idl_txn *ovs_idl_txn,
+bool mirror_run(struct ovsdb_idl_txn *ovs_idl_txn,
                 const struct ovsrec_mirror_table *,
                 const struct sbrec_mirror_table *,
                 const struct ovsrec_bridge *,

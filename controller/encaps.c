@@ -64,6 +64,9 @@ struct tunnel_ctx {
     const struct ovsrec_bridge *br_int;
     const struct sbrec_chassis *this_chassis;
     bool is_ha_chassis_member;
+
+    /* Set when a write to 'ovs_txn' is staged. */
+    bool updated;
 };
 
 struct tunnel_node {
@@ -302,11 +305,17 @@ tunnel_add(struct tunnel_ctx *tc,
         && tunnel->port->n_interfaces == 1
         && !strcmp(tunnel->port->interfaces[0]->type, encap->type)
         && smap_equal(&tunnel->port->interfaces[0]->options, &options)) {
+        const char *transient = smap_get(&tunnel->port->other_config,
+                                         "transient");
         if (tc->is_ha_chassis_member) {
-            ovsrec_port_update_other_config_setkey(tunnel->port, "transient",
-                                                   "true");
-        } else if (smap_get(&tunnel->port->other_config, "transient")) {
+            if (!transient || strcmp(transient, "true")) {
+                ovsrec_port_update_other_config_setkey(tunnel->port,
+                                                       "transient", "true");
+                tc->updated = true;
+            }
+        } else if (transient) {
             ovsrec_port_update_other_config_delkey(tunnel->port, "transient");
+            tc->updated = true;
         }
 
         if (old_id_format) {
@@ -317,6 +326,7 @@ tunnel_add(struct tunnel_ctx *tc,
                                                    tunnel_entry_id);
             ovsrec_interface_update_external_ids_setkey(
                 tunnel->port->interfaces[0], OVN_TUNNEL_ID, tunnel_entry_id);
+            tc->updated = true;
 
             shash_find_and_delete(&tc->tunnel, tunnel_entry_id_old);
         } else {
@@ -356,6 +366,7 @@ tunnel_add(struct tunnel_ctx *tc,
     }
 
     ovsrec_bridge_update_ports_addvalue(tc->br_int, port);
+    tc->updated = true;
 
     sset_add_and_free(&tc->port_names, port_name);
 
@@ -459,10 +470,16 @@ chassis_tzones_overlap(const struct sset *transport_zones,
     return false;
 }
 
-static void
+/* Removes from 'old_br_int' the tunnel ports whose name starts with 'prefix'.
+ *
+ * Returns true if a change was staged and therefore ovs-vswitchd still has to
+ * apply it, false if nothing was written to the OVS database. */
+static bool
 clear_old_tunnels(const struct ovsrec_bridge *old_br_int, const char *prefix,
                   size_t prefix_len)
 {
+    bool updated = false;
+
     for (size_t i = 0; i < old_br_int->n_ports; i++) {
         const struct ovsrec_port *port = old_br_int->ports[i];
         const char *id = smap_get(&port->external_ids, OVN_TUNNEL_ID);
@@ -473,8 +490,11 @@ clear_old_tunnels(const struct ovsrec_bridge *old_br_int, const char *prefix,
             VLOG_DBG("Clearing old tunnel port \"%s\" (%s) from bridge "
                      "\"%s\".", port->name, id, old_br_int->name);
             ovsrec_bridge_update_ports_delvalue(old_br_int, port);
+            updated = true;
         }
     }
+
+    return updated;
 }
 
 static bool
@@ -543,6 +563,7 @@ create_evpn_tunnels(struct tunnel_ctx *tc)
             ovsrec_port_set_external_ids(port, &id);
 
             ovsrec_bridge_update_ports_addvalue(tc->br_int, port);
+            tc->updated = true;
         }
 
         if (!is_evpn_tunnel_port(port, vxlan_port)) {
@@ -558,6 +579,7 @@ create_evpn_tunnels(struct tunnel_ctx *tc)
             ovsrec_port_set_external_ids(port, &id);
 
             ovsrec_port_set_interfaces(port, &iface, 1);
+            tc->updated = true;
         }
 
         free(name);
@@ -665,6 +687,7 @@ flow_based_tunnel_ensure(struct tunnel_ctx *tc, const char *tunnel_type,
 
     /* Add to bridge. */
     ovsrec_bridge_update_ports_addvalue(tc->br_int, port);
+    tc->updated = true;
 
     VLOG_INFO("Created flow-based %s tunnel port: %s", tunnel_type, port_name);
 
@@ -734,7 +757,12 @@ create_port_based_tunnels(struct tunnel_ctx *tc,
     }
 }
 
-void
+/* Creates, updates and removes the OVS tunnel ports that this chassis needs
+ * in order to reach the other chassis in its transport zones.
+ *
+ * Returns true if nothing was written to the OVS database, false if a change
+ * was staged and therefore ovs-vswitchd still has to apply it. */
+bool
 encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
            struct ovsdb_idl_txn *ovnsb_idl_txn,
            const struct ovsrec_bridge *br_int,
@@ -747,13 +775,15 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
            bool is_ha_chassis_member)
 {
     if (!ovs_idl_txn || !ovnsb_idl_txn || !br_int) {
-        return;
+        return true;
     }
 
     bool use_flow_based = is_flow_based_tunnels_enabled(ovs_table,
                                                         this_chassis);
     VLOG_DBG("Using %s tunnels for this chassis.",
              use_flow_based ? "flow-based" : "port-based");
+
+    bool encaps_synced = true;
 
     if (!current_br_int_name) {
         /* The controller has just started, we need to look through all
@@ -766,7 +796,9 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
             if (!strcmp(br->name, br_int->name)) {
                 continue;
             }
-            clear_old_tunnels(br, tunnel_prefix, prefix_len);
+            if (clear_old_tunnels(br, tunnel_prefix, prefix_len)) {
+                encaps_synced = false;
+            }
         }
 
         free(tunnel_prefix);
@@ -776,8 +808,8 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
          * the old one. */
         const struct ovsrec_bridge *old_br_int =
             get_bridge(bridge_table, current_br_int_name);
-        if (old_br_int) {
-            clear_old_tunnels(old_br_int, "", 0);
+        if (old_br_int && clear_old_tunnels(old_br_int, "", 0)) {
+            encaps_synced = false;
         }
 
         free(current_br_int_name);
@@ -822,6 +854,7 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
                      * to delete this one. */
                     ovsrec_bridge_update_ports_delvalue(br_int, port);
                     free(tunnel);
+                    encaps_synced = false;
                 }
             }
         }
@@ -847,6 +880,7 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
         ovsrec_bridge_update_ports_delvalue(tunnel->bridge, tunnel->port);
         shash_delete(&tc.tunnel, node);
         free(tunnel);
+        tc.updated = true;
     }
 
     /* Delete any stale EVPN tunnels. */
@@ -854,11 +888,17 @@ encaps_run(struct ovsdb_idl_txn *ovs_idl_txn,
         const struct ovsrec_port *port = node->data;
         ovsrec_bridge_update_ports_delvalue(br_int, port);
         shash_delete(&tc.evpn_tunnels, node);
+        tc.updated = true;
+    }
+
+    if (tc.updated) {
+        encaps_synced = false;
     }
 
     shash_destroy(&tc.tunnel);
     sset_destroy(&tc.port_names);
     shash_destroy(&tc.evpn_tunnels);
+    return encaps_synced;
 }
 
 /* Returns true if the database is all cleaned up, false if more work is

@@ -1033,6 +1033,8 @@ ctrl_register_ovs_idl(struct ovsdb_idl *ovs_idl)
     ovsdb_idl_add_column(ovs_idl, &ovsrec_interface_col_link_state);
     ovsdb_idl_add_table(ovs_idl, &ovsrec_table_ct_zone);
     ovsdb_idl_add_column(ovs_idl, &ovsrec_ct_zone_col_limit);
+    ovsdb_idl_add_column(ovs_idl, &ovsrec_open_vswitch_col_next_cfg);
+    ovsdb_idl_add_column(ovs_idl, &ovsrec_open_vswitch_col_cur_cfg);
 
     chassis_register_ovs_idl(ovs_idl);
     encaps_register_ovs_idl(ovs_idl);
@@ -8508,6 +8510,44 @@ ovsdb_idl_loop_next_cfg_inc(struct ovsdb_idl_loop *idl_loop)
     }
 }
 
+static bool
+is_ovn_managed_port(const struct ovsrec_port *port)
+{
+    /* OVN tunnels, patch ports, and mirrors. */
+    return smap_get(&port->external_ids, OVN_TUNNEL_ID)
+           || smap_get(&port->external_ids, "ovn-localnet-port")
+           || smap_get(&port->external_ids, "ovn-l2gateway-port")
+           || smap_get_bool(&port->external_ids, "ovn-owned", false);
+}
+
+/* Returns true if ovs-vswitchd has assigned an ofport number to every
+ * ovn-managed interface in 'port'. */
+static bool
+all_ofports_assigned(const struct ovsrec_bridge *br)
+{
+    for (size_t i = 0; i < br->n_ports; i++) {
+        const struct ovsrec_port *port = br->ports[i];
+
+        if (!is_ovn_managed_port(port)) {
+            continue;
+        }
+
+        for (size_t j = 0; j < port->n_interfaces; j++) {
+            const struct ovsrec_interface *iface = port->interfaces[j];
+            /* An ofport of 0 means that it has not been assigned yet and
+             * -1 means that ovs-vswitchd failed to add the interface. */
+            if (!iface->n_ofport || *iface->ofport == 0) {
+                return false;
+            } else if (*iface->ofport == -1) {
+                VLOG_WARN("ofport assignment failed for interface '%s' on"
+                              "'%s'", iface->name, br->name);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -8963,6 +9003,11 @@ main(int argc, char *argv[])
         pinctrl_update_swconn(br_int_remote.target,
                               br_int_remote.probe_interval);
 
+        /* Increment next_cfg to signal that ovn-controller has applied some
+         * changes to OVS. Wait for cur_cfg to catch up (i.e. ovs-vswitchd
+         * has installed them) before incrementing nb_cfg. */
+        bool increment_next_cfg = false;
+
         /* Enable ACL matching for double tagged traffic. */
         if (ovs_idl_txn && cfg) {
             int vlan_limit = smap_get_int(
@@ -9078,14 +9123,12 @@ main(int argc, char *argv[])
                                                              chassis->name);
                         sset_destroy(&tmp);
                     }
-                    encaps_run(ovs_idl_txn, ovnsb_idl_txn, br_int,
+                    bool encaps_synced = encaps_run(ovs_idl_txn, ovnsb_idl_txn,
+                               br_int,
                                sbrec_chassis_table_get(ovnsb_idl_loop.idl),
-                               chassis,
-                               sbg,
-                               ovs_table,
-                               &transport_zones,
-                               bridge_table,
-                               is_ha_chassis_member);
+                               chassis, sbg, ovs_table, &transport_zones,
+                               bridge_table, is_ha_chassis_member);
+                    increment_next_cfg |= !encaps_synced;
 
                     ovn_netlink_notifiers_run();
 
@@ -9143,38 +9186,39 @@ main(int argc, char *argv[])
                         if (ct_zones_data) {
                             stopwatch_start(CT_ZONE_COMMIT_STOPWATCH_NAME,
                                             time_msec());
-                            ct_zones_commit(br_int, br_int_dp, ovs_idl_txn,
-                                            &ct_zones_data->ctx);
+                            bool ct_zones_synced = ct_zones_commit(br_int,
+                                                       br_int_dp, ovs_idl_txn,
+                                                       &ct_zones_data->ctx);
                             stopwatch_stop(CT_ZONE_COMMIT_STOPWATCH_NAME,
                                            time_msec());
+                            increment_next_cfg |= !ct_zones_synced;
                         }
                         if (bfd_chassis_data) {
                             stopwatch_start(
                                 BFD_RUN_STOPWATCH_NAME, time_msec());
-                            bfd_run(
+                            bool bfd_synced = bfd_run(
                                 ovsrec_interface_table_get(ovs_idl_loop.idl),
                                 br_int, &bfd_chassis_data->bfd_chassis,
                                 chassis, sbrec_sb_global_table_get(
-                                    ovnsb_idl_loop.idl),
-                                ovs_table
-                            );
+                                             ovnsb_idl_loop.idl),
+                                ovs_table);
                             stopwatch_stop(
                                 BFD_RUN_STOPWATCH_NAME, time_msec());
+                            increment_next_cfg |= !bfd_synced;
                         }
                     }
-
-                    bool patch_ports_synced = true;
 
                     runtime_data = engine_get_data(&en_runtime_data);
                     if (runtime_data) {
                         stopwatch_start(PATCH_RUN_STOPWATCH_NAME, time_msec());
-                        patch_ports_synced = patch_run(
+                        bool patch_ports_synced = patch_run(
                             ovs_idl_txn, sbrec_port_binding_by_type,
                             ovsrec_bridge_table_get(ovs_idl_loop.idl),
                             ovsrec_open_vswitch_table_get(ovs_idl_loop.idl),
                             ovsrec_port_by_name, br_int, chassis,
                             &runtime_data->local_datapaths);
                         stopwatch_stop(PATCH_RUN_STOPWATCH_NAME, time_msec());
+                        increment_next_cfg |= !patch_ports_synced;
 
                         if (vif_plug_provider_has_providers() && ovs_idl_txn) {
                             struct vif_plug_ctx_in vif_plug_ctx_in = {
@@ -9238,11 +9282,12 @@ main(int argc, char *argv[])
                                     ovnsb_idl_loop.cur_cfg);
                         stopwatch_stop(PINCTRL_RUN_STOPWATCH_NAME,
                                        time_msec());
-                        mirror_run(ovs_idl_txn,
+                        bool mirrors_synced = mirror_run(ovs_idl_txn,
                                    ovsrec_mirror_table_get(ovs_idl_loop.idl),
                                    sbrec_mirror_table_get(ovnsb_idl_loop.idl),
                                    br_int,
                                    &runtime_data->lbinding_data.bindings);
+                        increment_next_cfg |= !mirrors_synced;
                         /* Updating monitor conditions if runtime data or
                          * logical datapath goups changed. */
                         if (engine_node_changed(&en_runtime_data)
@@ -9288,11 +9333,13 @@ main(int argc, char *argv[])
                             }
                         }
                         if (ovs_idl_txn) {
-                            update_qos(sbrec_port_binding_by_name, ovs_idl_txn,
-                                       ovsrec_port_by_qos,
-                                       ovsrec_qos_table_get(ovs_idl_loop.idl),
-                                       &runtime_data->qos_map,
-                                       ovs_table, bridge_table);
+                            bool update_qos_synced = update_qos(
+                                     sbrec_port_binding_by_name,
+                                     ovs_idl_txn, ovsrec_port_by_qos,
+                                     ovsrec_qos_table_get(ovs_idl_loop.idl),
+                                     &runtime_data->qos_map,
+                                     ovs_table, bridge_table);
+                            increment_next_cfg |= !update_qos_synced;
                         }
                     }
 
@@ -9302,10 +9349,20 @@ main(int argc, char *argv[])
                                      chassis, mac_cache_data);
                     }
 
-                    /* Wait for patch ports to be installed and synced before
-                     * incrementing nb_cfg so that --wait=hv properly waits
-                     * for patch ports. */
-                    if (patch_ports_synced) {
+                    if (increment_next_cfg && cfg && ovs_idl_txn) {
+                        /* The verify and write of a read-verify-write.
+                         * This means if next_cfg has been incremented during
+                         * this iteration the ovs txn will fail, but it will
+                         * try again on the next iteration. */
+                        ovsrec_open_vswitch_verify_next_cfg(cfg);
+                        ovsrec_open_vswitch_set_next_cfg(cfg,
+                                                         cfg->next_cfg + 1);
+                    }
+
+                    /* Wait for config to be applied to OVS before incrementing
+                     * nb_cfg so --wait=hv properly waits. */
+                    if (all_ofports_assigned(br_int) &&
+                        cfg && cfg->cur_cfg >= cfg->next_cfg) {
                         /* Snapshot (nb_cfg, sb_ts) atomically from SB_Global
                          * and pair them through the barrier ack so the
                          * eventual completion can be attributed to the
@@ -9465,6 +9522,7 @@ main(int argc, char *argv[])
         }
 
         int ovs_txn_status = ovsdb_idl_loop_commit_and_wait(&ovs_idl_loop);
+
         if (!ovs_txn_status) {
             /* The transaction failed. */
             vif_plug_clear_deleted(

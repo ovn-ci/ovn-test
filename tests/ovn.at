@@ -41678,7 +41678,7 @@ nb_cfg="$(fetch_column nb:NB_Global nb_cfg)"
 check ovn-nbctl --wait=sb lsp-add-localnet-port ls1 ln1 phys
 
 OVS_WAIT_UNTIL([test $(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data compute) -gt $runtime_data_runs])
-check_row_count Chassis_Private 1 name=hv1 nb_cfg="${nb_cfg}"
+check_row_count Chassis_Private 1 name=hv1 nb_cfg="${((nb_cfg+1))}"
 
 # Controller should now have sent transaction to create the patch port, but it
 # has not yet been received by ovsdb-server.
@@ -48880,6 +48880,500 @@ AT_CHECK([ovs-vsctl show | grep -c patch-br-int-to-ln1], [1], [0
 ])
 AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
     | grep in_port=$ofport], [1], [])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+m4_define([NEXT_CFG_HELPERS], [
+dnl Helpers for the "ovn-controller next_cfg" tests.
+
+dnl Prints the state the helpers below depend on.  Used on failure.
+dump_cfg_state() {
+    echo "SB nb_cfg=$(fetch_column SB_Global nb_cfg)"
+    echo "Chassis_Private nb_cfg=$(fetch_column Chassis_Private nb_cfg name=hv1)"
+    echo "br-int ovn-nb-cfg=$(as hv1 ovs-vsctl --if-exists --bare get Bridge br-int external_ids:ovn-nb-cfg)"
+    echo "cur_cfg=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg) next_cfg=$(as hv1 ovs-vsctl get Open_vSwitch . next_cfg)"
+    echo "runtime_data recomputes=$(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute)"
+    as hv1 ovs-vsctl --columns=name,ofport list Interface
+}
+
+dnl Waits until ovs-vswitchd has caught up with next_cfg and hv1 has
+dnl reported the current nb_cfg.
+wait_for_cfg_sync() {
+    OVS_WAIT_UNTIL([
+        local sb_nb=$(fetch_column SB_Global nb_cfg)
+        local ch_nb=$(fetch_column Chassis_Private nb_cfg name=hv1)
+        local ovs_nb=$(as hv1 ovs-vsctl --if-exists --bare get Bridge br-int external_ids:ovn-nb-cfg | xargs)
+        local cur=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg)
+        local next=$(as hv1 ovs-vsctl get Open_vSwitch . next_cfg)
+        test -n "$sb_nb" && test "$ch_nb" = "$sb_nb" &&
+            test "$ovs_nb" = "$sb_nb" && test "$cur" = "$next"
+    ], [dump_cfg_state])
+}
+
+next_cfg() {
+    as hv1 ovs-vsctl get Open_vSwitch . next_cfg
+}
+
+dnl Checks that iterations which only write bookkeeping don't move next_cfg.
+check_idle_no_increment() {
+    expected=${1}
+    for i in 1 2 3; do
+        check ovn-nbctl --wait=sb sync
+        sb_nb=$(fetch_column SB_Global nb_cfg)
+        OVS_WAIT_UNTIL([test "$(as hv1 ovs-vsctl --if-exists --bare get Bridge br-int external_ids:ovn-nb-cfg | xargs)" = "$sb_nb"],
+                       [dump_cfg_state])
+        got=$(next_cfg)
+        echo "idle round $i: next_cfg=$got, expected $expected"
+        AT_CHECK([test "$got" = "$expected"], [0], [], [], [dump_cfg_state])
+    done
+}
+
+dnl Checks that a recompute against an up-to-date database doesn't move
+dnl next_cfg.
+check_recompute_no_increment() {
+    local expected=${1}
+    for i in 1 2 3; do
+        runs=$(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute)
+        check as hv1 ovn-appctl -t ovn-controller inc-engine/recompute
+        OVS_WAIT_UNTIL([test $(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute) -gt $runs],
+                       [dump_cfg_state])
+        got=$(next_cfg)
+        echo "recompute round $i: next_cfg=$got, expected $expected"
+        AT_CHECK([test "$got" = "$expected"], [0], [], [], [dump_cfg_state])
+    done
+}
+
+dnl Checks that a configuration change caused exactly the expected number of
+dnl next_cfg increments.
+check_next_cfg_diff() {
+    local before=${1} after=${2} expected=${3}
+    echo "next_cfg $before -> $after, delta=$((after - before)), expected $expected"
+    AT_CHECK([test $((after - before)) -eq $expected], [0], [], [],
+             [dump_cfg_state])
+}
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- patch ports])
+dnl Isolates patch_run().
+
+NEXT_CFG_HELPERS
+
+ovn_start
+check ovn-nbctl ls-add ls1
+net_add n
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+ovn_attach n br-phys 192.168.0.1
+
+check ovn-nbctl lsp-add ls1 lsp1
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait -- add-port br-int vif1 \
+                    -- set Interface vif1 external_ids:iface-id=lsp1 \
+                    -- set Interface vif1 type=internal
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+cur0=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+echo "baseline: next_cfg=$next0 cur_cfg=$cur0 sb nb_cfg=$sb_nb0"
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+dnl Creates the patch port pair.
+check ovn-nbctl --wait=sb lsp-add-localnet-port ls1 ln1 phys
+check as hv1 ovs-vsctl wait-until Interface patch-br-int-to-ln1 "ofport>0"
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+cur1=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg)
+check_next_cfg_diff $next0 $next1 1
+AT_CHECK([test "$cur1" -gt "$cur0"])
+
+check_idle_no_increment $next1
+check_recompute_no_increment $next1
+
+dnl Removes the patch ports.
+check ovn-nbctl --wait=sb lsp-del ln1
+OVS_WAIT_UNTIL([test -z "$(as hv1 ovs-vsctl --bare --columns name find Port name=patch-br-int-to-ln1)"])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 1
+
+check_idle_no_increment $next2
+check_recompute_no_increment $next2
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- tunnel ports])
+dnl Isolates encaps_run().
+
+NEXT_CFG_HELPERS
+
+ovn_start
+net_add n
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n br-phys 192.168.0.1
+check ovn-nbctl --wait=hv sync
+
+dnl No peer chassis yet, so hv1 must have no tunnel port.
+AT_CHECK([test -z "$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)"])
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+cur0=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+echo "baseline: next_cfg=$next0 cur_cfg=$cur0 sb nb_cfg=$sb_nb0"
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+dnl A second chassis creates a tunnel port on hv1.
+sim_add hv2
+as hv2
+check ovs-vsctl add-br br-phys
+ovn_attach n br-phys 192.168.0.2
+
+OVS_WAIT_UNTIL([test -n "$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)"])
+tun=$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)
+check as hv1 ovs-vsctl wait-until Interface $tun "ofport>0"
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+cur1=$(as hv1 ovs-vsctl get Open_vSwitch . cur_cfg)
+check_next_cfg_diff $next0 $next1 1
+AT_CHECK([test "$cur1" -gt "$cur0"])
+
+check_idle_no_increment $next1
+check_recompute_no_increment $next1
+
+dnl Moving hv1 to another transport zone deletes the tunnel port.
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait set open . external-ids:ovn-transport-zones=tz1
+OVS_WAIT_UNTIL([test -z "$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)"])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 1
+
+check_idle_no_increment $next2
+check_recompute_no_increment $next2
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- QoS])
+dnl Isolates update_qos().
+
+NEXT_CFG_HELPERS
+
+ovn_start
+check ovn-nbctl ls-add ls1
+check ovn-nbctl lsp-add-localnet-port ls1 ln1 phys
+net_add n
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+ovn_attach n br-phys 192.168.0.1
+
+check ovn-nbctl lsp-add ls1 lsp1
+check ovn-nbctl lsp-set-addresses lsp1 "f0:00:00:00:00:01"
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait -- add-port br-int vif1 \
+                    -- set Interface vif1 external_ids:iface-id=lsp1 \
+                    -- set Interface vif1 type=internal
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+check as hv1 ovs-vsctl wait-until Interface patch-br-int-to-ln1 "ofport>0"
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+echo "baseline: next_cfg=$next0 sb nb_cfg=$sb_nb0"
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+dnl Creates the Qos and Queue rows.
+check ovn-nbctl --wait=sb set Logical_Switch_Port lsp1 \
+    options:qos_min_rate=200000 options:qos_max_rate=350000
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl list qos | grep -c linux-htb) -eq 1])
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl list queue | grep -c 'max-rate="350000"') -eq 1])
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+check_next_cfg_diff $next0 $next1 1
+
+check_idle_no_increment $next1
+
+dnl Re-queues the port for update_qos() without changing its QoS options.
+rd_runs=$(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data compute)
+check ovn-nbctl --wait=sb lsp-set-addresses lsp1 "f0:00:00:00:00:02"
+OVS_WAIT_UNTIL([test $(as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data compute) -gt $rd_runs])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 0
+
+dnl Deletes the Qos and Queue rows.
+check ovn-nbctl --wait=sb set Logical_Switch_Port lsp1 \
+    options:qos_min_rate=0 options:qos_max_rate=0
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl list queue | grep -c 'max-rate="350000"') -eq 0])
+
+wait_for_cfg_sync
+next3=$(next_cfg)
+check_next_cfg_diff $next2 $next3 1
+
+check_idle_no_increment $next3
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- ct zones])
+dnl Isolates ct_zones_commit().
+
+NEXT_CFG_HELPERS
+
+ovn_start
+check ovn-nbctl ls-add ls1
+net_add n
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n br-phys 192.168.0.1
+
+check ovn-nbctl lsp-add ls1 lsp1
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait -- add-port br-int vif1 \
+                    -- set Interface vif1 external_ids:iface-id=lsp1 \
+                    -- set Interface vif1 type=internal
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+dnl No limit yet, so no Datapath:ct_zones rows.
+AT_CHECK([test $(as hv1 ovs-vsctl --no-headings --format=table list CT_Zone | wc -l) -eq 0])
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+echo "baseline: next_cfg=$next0 sb nb_cfg=$sb_nb0"
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+dnl Creates Datapath:ct_zones rows for the port and the dnat and snat zones.
+check ovn-nbctl --wait=sb set Logical_Switch ls1 other_config:ct-zone-limit=10
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl --no-headings --format=table list CT_Zone | wc -l) -eq 3])
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+check_next_cfg_diff $next0 $next1 1
+
+check_idle_no_increment $next1
+check_recompute_no_increment $next1
+
+dnl Deletes the rows.
+check ovn-nbctl --wait=sb remove Logical_Switch ls1 other_config ct-zone-limit
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl --no-headings --format=table list CT_Zone | wc -l) -eq 0])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 1
+
+check_idle_no_increment $next2
+check_recompute_no_increment $next2
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- BFD])
+dnl Isolates bfd_run().  Each gateway chassis change also makes encaps_run()
+dnl set or clear the tunnel's transient flag.  encaps_run() runs before the
+dnl engine, so it sees the change one iteration after bfd_run(); thus next_cfg
+dnl increments by 2.
+
+NEXT_CFG_HELPERS
+
+ovn_start
+check ovn-nbctl ls-add ls1
+net_add n
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n br-phys 192.168.0.$i
+done
+
+check ovn-nbctl lsp-add ls1 lsp1
+check ovn-nbctl lsp-set-addresses lsp1 "f0:00:00:00:00:01 192.168.1.101"
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait -- add-port br-int vif1 \
+                    -- set Interface vif1 external_ids:iface-id=lsp1 \
+                    -- set Interface vif1 type=internal
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lrp1 00:00:01:01:02:03 192.168.1.1/24
+check ovn-nbctl lsp-add-router-port ls1 rp1 lrp1
+
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+OVS_WAIT_UNTIL([test -n "$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)"])
+tun=$(as hv1 ovs-vsctl --bare --columns name find Interface type=geneve)
+check as hv1 ovs-vsctl wait-until Interface $tun "ofport>0"
+dnl No HA chassis group yet, so BFD must be off.
+AT_CHECK([test -z "$(as hv1 ovs-vsctl --bare --columns bfd find Interface name=$tun)"])
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+echo "baseline: next_cfg=$next0 sb nb_cfg=$sb_nb0"
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+check ovn-nbctl lrp-set-gateway-chassis lrp1 hv1 20
+check ovn-nbctl --wait=sb lrp-set-gateway-chassis lrp1 hv2 10
+OVS_WAIT_UNTIL([as hv1 ovs-vsctl --bare --columns bfd find Interface name=$tun | grep -q enable=true])
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+check_next_cfg_diff $next0 $next1 2
+
+check_idle_no_increment $next1
+check_recompute_no_increment $next1
+
+dnl Back to one gateway chassis: BFD and the transient flag are cleared.
+check ovn-nbctl --wait=sb lrp-del-gateway-chassis lrp1 hv2
+OVS_WAIT_UNTIL([test -z "$(as hv1 ovs-vsctl --bare --columns bfd find Interface name=$tun)"])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 2
+
+check_idle_no_increment $next2
+check_recompute_no_increment $next2
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller next_cfg -- mirrors])
+AT_KEYWORDS([Mirror])
+dnl Isolates mirror_run().
+
+NEXT_CFG_HELPERS
+
+ovn_start
+check ovn-nbctl ls-add ls1
+check ovn-nbctl lsp-add ls1 lsp1
+net_add n
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n br-phys 192.168.0.1
+as hv1 ovn-appctl vlog/set jsonrpc:dbg
+
+dnl Without --no-wait, ovs-vsctl bumps next_cfg itself.
+check as hv1 ovs-vsctl --no-wait -- add-port br-int vif1 \
+                    -- set Interface vif1 external_ids:iface-id=lsp1 \
+                    -- set Interface vif1 type=internal
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+vif1_uuid=$(as hv1 ovs-vsctl get Port vif1 _uuid)
+
+wait_for_cfg_sync
+next0=$(next_cfg)
+sb_nb0=$(fetch_column SB_Global nb_cfg)
+
+check_idle_no_increment $next0
+check_recompute_no_increment $next0
+
+dnl Creates the Mirror row and the ovn-mirror0 tunnel port.
+check ovn-nbctl mirror-add mirror0 gre 0 to-lport 172.16.0.100
+mirror0=$(fetch_column nb:Mirror _uuid name=mirror0)
+check ovn-nbctl --wait=sb lsp-attach-mirror lsp1 mirror0
+check as hv1 ovs-vsctl wait-until Interface ovn-mirror0 "ofport>0"
+OVS_WAIT_UNTIL([test "$(as hv1 ovs-vsctl --bare --columns select_dst_port find Mirror name=mirror0)" = "$vif1_uuid"])
+
+wait_for_cfg_sync
+next1=$(next_cfg)
+check_next_cfg_diff $next0 $next1 1
+
+check_idle_no_increment $next1
+check_recompute_no_increment $next1
+
+check ovn-nbctl --wait=sb set Mirror $mirror0 index=5
+OVS_WAIT_UNTIL([test "$(as hv1 ovs-vsctl get Interface ovn-mirror0 options:key | xargs)" = "5"])
+
+wait_for_cfg_sync
+next2=$(next_cfg)
+check_next_cfg_diff $next1 $next2 1
+
+check_idle_no_increment $next2
+check_recompute_no_increment $next2
+
+check ovn-nbctl --wait=sb set Mirror $mirror0 filter=both
+OVS_WAIT_UNTIL([test "$(as hv1 ovs-vsctl --bare --columns select_src_port find Mirror name=mirror0)" = "$vif1_uuid"])
+
+wait_for_cfg_sync
+next3=$(next_cfg)
+check_next_cfg_diff $next2 $next3 1
+
+check_idle_no_increment $next3
+check_recompute_no_increment $next3
+
+dnl Deletes the Mirror row and the tunnel port.
+check ovn-nbctl --wait=sb lsp-detach-mirror lsp1 mirror0
+OVS_WAIT_UNTIL([test -z "$(as hv1 ovs-vsctl --bare --columns name find Port name=ovn-mirror0)"])
+AT_CHECK([test -z "$(as hv1 ovs-vsctl --bare --columns name list Mirror)"])
+
+wait_for_cfg_sync
+next4=$(next_cfg)
+check_next_cfg_diff $next3 $next4 1
+
+check_idle_no_increment $next4
+check_recompute_no_increment $next4
+
+check ovn-nbctl --wait=hv sync
+check_row_count Chassis_Private 1 name=hv1 nb_cfg\>$sb_nb0
 
 OVN_CLEANUP([hv1])
 AT_CLEANUP
