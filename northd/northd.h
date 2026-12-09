@@ -726,6 +726,9 @@ struct ovn_port {
 
     bool lsp_can_be_inc_processed; /* If it can be incrementally processed when
                                       the port changes. */
+    bool lsp_is_wire;              /* Whether 'nbsp' was a "wire" LSP when it
+                                      was last set.  'nbsp' itself already
+                                      shows a new type. */
 
     /* Logical router port data. */
     const struct nbrec_logical_router_port *nbrp; /* May be NULL. */
@@ -1145,10 +1148,19 @@ lsp_is_router(const struct nbrec_logical_switch_port *nbsp)
                && smap_get_bool(&nbsp->options, "is_router", false));
 }
 
+/* A "wire" LSP is one end of a point-to-point link to the LSP named in its
+ * 'peer' column.  It is not part of the logical switch's broadcast domain. */
+static inline bool
+lsp_is_wire(const struct nbrec_logical_switch_port *nbsp)
+{
+    return !strcmp(nbsp->type, "wire");
+}
+
 static inline bool
 lsp_can_receive_multicast(const struct nbrec_logical_switch_port *nbsp)
 {
-    return smap_get_bool(&nbsp->options, "receive_multicast", true);
+    return !lsp_is_wire(nbsp)
+           && smap_get_bool(&nbsp->options, "receive_multicast", true);
 }
 
 static inline bool

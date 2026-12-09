@@ -48885,3 +48885,785 @@ AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- dataplane])
+AT_KEYWORDS([wire])
+ovn_start
+
+# A wire pair across two chassis, a wire whose peer does not exist, and two
+# VIFs on the same logical switch.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 wa -- lsp-set-type wa wire peer=wb
+check ovn-nbctl lsp-add sw0 wb -- lsp-set-type wb wire peer=wa
+check ovn-nbctl lsp-add sw0 wc -- lsp-set-type wc wire peer=wd
+check ovn-nbctl lsp-add sw0 vif -- \
+    lsp-set-addresses vif "f0:00:00:00:00:03 192.168.0.3"
+check ovn-nbctl lsp-add sw0 vif2 -- \
+    lsp-set-addresses vif2 "f0:00:00:00:00:04 192.168.0.4"
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 wa
+add_port hv1 vif2
+add_port hv2 wb
+add_port hv2 wc
+add_port hv2 vif
+
+OVN_POPULATE_ARP
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+: > wa.expected
+: > wb.expected
+: > wc.expected
+: > vif.expected
+
+# A unicast frame to an unknown MAC, an ARP request for the VIF's address and
+# a VLAN-tagged frame all go to the peer only, and nobody answers the ARP.
+unicast=aabbccddeeff00000000000a08000001020304050607
+arp=ffffffffffff00000000000a08060001080006040001\
+00000000000ac0a8000a000000000000c0a80003
+vlan=aabbccddeeff00000000000a810000640800000102030405
+for packet in $unicast $arp $vlan; do
+    as hv1 ovs-appctl netdev-dummy/receive wa $packet
+    echo $packet >> wb.expected
+done
+reply=000000000000aabbccddeeff08000001020304050607
+as hv2 ovs-appctl netdev-dummy/receive wb $reply
+echo $reply >> wa.expected
+
+# A broadcast from a VIF floods to the other VIF and to no wire.
+flood=fffffffffffff0000000000408060001080006040001\
+f00000000004c0a80004000000000000c0a80063
+as hv1 ovs-appctl netdev-dummy/receive vif2 $flood
+echo $flood >> vif.expected
+
+# A wire without a usable peer drops what it receives: nobody answers the ARP
+# request, and the broadcast for an unknown address does not flood.
+bcast=ffffffffffff00000000000a08060001080006040001\
+00000000000ac0a8000a000000000000c0a80063
+as hv2 ovs-appctl netdev-dummy/receive wc $arp
+as hv2 ovs-appctl netdev-dummy/receive wc $bcast
+
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [wb.expected])
+OVN_CHECK_PACKETS([hv1/wa-tx.pcap], [wa.expected])
+OVN_CHECK_PACKETS([hv2/vif-tx.pcap], [vif.expected])
+
+# Disabling one end drops traffic in both directions.
+check ovn-nbctl --wait=hv set logical_switch_port wb enabled=false
+as hv1 ovs-appctl netdev-dummy/receive wa $unicast
+as hv1 ovs-appctl netdev-dummy/receive wa $arp
+as hv2 ovs-appctl netdev-dummy/receive wb $reply
+as hv2 ovs-appctl netdev-dummy/receive wb $arp
+as hv2 ovs-appctl netdev-dummy/receive wb $bcast
+
+# Enabling it reconnects the wire.  Only the frames sent after that arrive,
+# and none of the frames dropped above reached a VIF or got an answer.
+check ovn-nbctl --wait=hv set logical_switch_port wb enabled=true
+as hv1 ovs-appctl netdev-dummy/receive wa $unicast
+as hv2 ovs-appctl netdev-dummy/receive wb $reply
+echo $unicast >> wb.expected
+echo $reply >> wa.expected
+last=f00000000003f000000000040800000102030405
+as hv1 ovs-appctl netdev-dummy/receive vif2 $last
+echo $last >> vif.expected
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [wb.expected])
+OVN_CHECK_PACKETS([hv1/wa-tx.pcap], [wa.expected])
+OVN_CHECK_PACKETS([hv2/vif-tx.pcap], [vif.expected])
+OVN_CHECK_PACKETS([hv2/wc-tx.pcap], [wc.expected])
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- dataplane behind parent ports])
+AT_KEYWORDS([wire])
+ovn_start
+
+# The parent ports pa on hv1 and pb on hv2 are on their own logical switch.
+# On sw0, wa (pa, tag 10) and wb (pb, tag 20) are a wire across the chassis,
+# wc (pa, tag 11) and wd (pa, tag 12) a wire through one parent, and the
+# wire we on hv2 and wf (pb, tag 21) a wire with one end behind a parent.
+check ovn-nbctl ls-add par -- lsp-add par pa -- lsp-add par pb
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 wa pa 10 -- lsp-set-type wa wire peer=wb
+check ovn-nbctl lsp-add sw0 wb pb 20 -- lsp-set-type wb wire peer=wa
+check ovn-nbctl lsp-add sw0 wc pa 11 -- lsp-set-type wc wire peer=wd
+check ovn-nbctl lsp-add sw0 wd pa 12 -- lsp-set-type wd wire peer=wc
+check ovn-nbctl lsp-add sw0 we -- lsp-set-type we wire peer=wf
+check ovn-nbctl lsp-add sw0 wf pb 21 -- lsp-set-type wf wire peer=we
+check ovn-nbctl lsp-add sw0 vif -- \
+    lsp-set-addresses vif "f0:00:00:00:00:03 192.168.0.3"
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 pa
+add_port hv2 pb
+add_port hv2 we
+add_port hv2 vif
+
+OVN_POPULATE_ARP
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+# An 802.1Q header with VLAN ID $1.
+tag() {
+    printf '8100%04x' $1
+}
+ab=aabbccddeeff00000000000a
+ba=00000000000aaabbccddeeff
+data=08000001020304050607
+: > pa.expected
+: > pb.expected
+: > we.expected
+: > vif.expected
+
+# Untagged frames and frames with an unused tag are the parent's own: they
+# reach no wire and no VIF.
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$data
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 99)$data
+
+# Across the chassis the tag changes from wa's to wb's and back, and a tag
+# the sender added itself stays inside.
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 10)$data
+echo $ab$(tag 20)$data >> pb.expected
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 10)$(tag 100)$data
+echo $ab$(tag 20)$(tag 100)$data >> pb.expected
+as hv2 ovs-appctl netdev-dummy/receive pb $ba$(tag 20)$data
+echo $ba$(tag 10)$data >> pa.expected
+
+# Through one parent, frames leave pa again with the peer's tag.
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 11)$data
+echo $ab$(tag 12)$data >> pa.expected
+as hv1 ovs-appctl netdev-dummy/receive pa $ba$(tag 12)$data
+echo $ba$(tag 11)$data >> pa.expected
+
+# Between a wire and a wire behind a parent.
+as hv2 ovs-appctl netdev-dummy/receive we $ab$data
+echo $ab$(tag 21)$data >> pb.expected
+as hv2 ovs-appctl netdev-dummy/receive pb $ba$(tag 21)$data
+echo $ba$data >> we.expected
+
+OVN_CHECK_PACKETS([hv1/pa-tx.pcap], [pa.expected])
+OVN_CHECK_PACKETS([hv2/pb-tx.pcap], [pb.expected])
+OVN_CHECK_PACKETS([hv2/we-tx.pcap], [we.expected])
+OVN_CHECK_PACKETS([hv2/vif-tx.pcap], [vif.expected])
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- dataplane between availability zones])
+AT_KEYWORDS([wire])
+
+# wa in az1 on hv1 and wb in az2 on hv2 are the two ends of a wire.  As with
+# CMS-managed interconnection, each zone has the other's chassis as a remote
+# chassis, and the CMS assigns the tunnel keys: the logical switch has key 100
+# in both zones.  As ovn-kubernetes does, each zone allocates its own port
+# keys, so both ends have key 1, and neither names its peer.
+ovn_start az1
+ovn_start az2
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    check ovs-vsctl set open . external_ids:ovn-is-interconn=true
+    ovn_az_attach az$i n1 br-phys 192.168.0.$i
+done
+check ovn_as az1 ovn-sbctl chassis-add hv2 geneve 192.168.0.2 -- \
+    set chassis hv2 other_config:is-remote=true
+check ovn_as az2 ovn-sbctl chassis-add hv1 geneve 192.168.0.1 -- \
+    set chassis hv1 other_config:is-remote=true
+
+add_wire() {
+    ovn_as $1
+    check ovn-nbctl ls-add sw0 -- \
+        set logical_switch sw0 other_config:requested-tnl-key=100
+    check ovn-nbctl lsp-add sw0 $2 -- lsp-set-type $2 wire -- \
+        set logical_switch_port $2 options:requested-tnl-key=1 \
+        options:peer-chassis=$3 options:peer-tunnel-key=1
+    check ovn-nbctl lsp-add sw0 v$2 -- \
+        lsp-set-addresses v$2 "f0:00:00:00:00:0$4 192.168.1.$4"
+}
+add_wire az1 wa hv2 1
+add_wire az2 wb hv1 2
+
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 wa
+add_port hv1 vwa
+add_port hv2 wb
+add_port hv2 vwb
+
+OVN_POPULATE_ARP
+for az in az1 az2; do
+    ovn_as $az
+    wait_for_ports_up
+    check ovn-nbctl --wait=hv sync
+done
+
+# Each chassis tunnels what it receives on its end to the other, with that
+# end's key as the logical input port and the same key as the output port.
+wire_encap() {
+    as $1 ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | \
+        grep 'priority=151'
+}
+for hv in hv1 hv2; do
+    OVS_WAIT_UNTIL([wire_encap $hv],
+        [as $hv ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG])
+done
+AT_CHECK([wire_encap hv1 | grep -cE '0x1->(reg14|NXM_NX_REG14)'], [0], [1
+])
+AT_CHECK([wire_encap hv2 | grep -cE '0x1->(reg14|NXM_NX_REG14)'], [0], [1
+])
+
+# Frames cross the wire in both directions, and reach no VIF.
+ab=aabbccddeeff00000000000a08000001020304050607
+ba=000000000000aabbccddeeff08000001020304050607
+as hv1 ovs-appctl netdev-dummy/receive wa $ab
+as hv2 ovs-appctl netdev-dummy/receive wb $ba
+echo $ab > wb.expected
+echo $ba > wa.expected
+: > vif.expected
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [wb.expected])
+OVN_CHECK_PACKETS([hv1/wa-tx.pcap], [wa.expected])
+OVN_CHECK_PACKETS([hv1/vwa-tx.pcap], [vif.expected])
+OVN_CHECK_PACKETS([hv2/vwb-tx.pcap], [vif.expected])
+
+# A broadcast from a VIF reaches no wire.
+flood=fffffffffffff0000000000108060001080006040001\
+f00000000001c0a80101000000000000c0a80163
+as hv1 ovs-appctl netdev-dummy/receive vwa $flood
+
+# Disabling wa in az1 stops both directions, and what wa sends does not
+# reach the local pipeline's VIF either.
+ovn_as az1 check ovn-nbctl --wait=hv set logical_switch_port wa enabled=false
+OVS_WAIT_WHILE([wire_encap hv1])
+as hv1 ovs-appctl netdev-dummy/receive wa $ab
+as hv1 ovs-appctl netdev-dummy/receive wa $flood
+as hv2 ovs-appctl netdev-dummy/receive wb $ba
+
+# Enabling it reconnects the wire.  Only the frames sent after that arrive.
+ovn_as az1 check ovn-nbctl --wait=hv set logical_switch_port wa enabled=true
+OVS_WAIT_UNTIL([wire_encap hv1])
+as hv1 ovs-appctl netdev-dummy/receive wa $ab
+as hv2 ovs-appctl netdev-dummy/receive wb $ba
+echo $ab >> wb.expected
+echo $ba >> wa.expected
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [wb.expected])
+OVN_CHECK_PACKETS([hv1/wa-tx.pcap], [wa.expected])
+OVN_CHECK_PACKETS([hv1/vwa-tx.pcap], [vif.expected])
+OVN_CHECK_PACKETS([hv2/vwb-tx.pcap], [vif.expected])
+
+OVN_CLEANUP_SBOX([hv1])
+OVN_CLEANUP_SBOX([hv2])
+OVN_CLEANUP_AZ([az1])
+OVN_CLEANUP_AZ([az2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- behind a parent port between availability zones])
+AT_KEYWORDS([wire])
+
+# wa in az1 is behind the parent port pa on hv1 with tag 10, and its peer is
+# the wire wb in az2 on hv2.  The ends have different keys, 5 and 6.
+ovn_start az1
+ovn_start az2
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    check ovs-vsctl set open . external_ids:ovn-is-interconn=true
+    ovn_az_attach az$i n1 br-phys 192.168.0.$i
+done
+check ovn_as az1 ovn-sbctl chassis-add hv2 geneve 192.168.0.2 -- \
+    set chassis hv2 other_config:is-remote=true
+check ovn_as az2 ovn-sbctl chassis-add hv1 geneve 192.168.0.1 -- \
+    set chassis hv1 other_config:is-remote=true
+
+ovn_as az1
+check ovn-nbctl ls-add par -- lsp-add par pa
+check ovn-nbctl ls-add sw0 -- \
+    set logical_switch sw0 other_config:requested-tnl-key=100
+check ovn-nbctl lsp-add sw0 wa pa 10 -- lsp-set-type wa wire -- \
+    set logical_switch_port wa options:requested-tnl-key=5 \
+    options:peer-chassis=hv2 options:peer-tunnel-key=6
+ovn_as az2
+check ovn-nbctl ls-add sw0 -- \
+    set logical_switch sw0 other_config:requested-tnl-key=100
+check ovn-nbctl lsp-add sw0 wb -- lsp-set-type wb wire -- \
+    set logical_switch_port wb options:requested-tnl-key=6 \
+    options:peer-chassis=hv1 options:peer-tunnel-key=5
+
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 pa
+add_port hv2 wb
+
+OVN_POPULATE_ARP
+for az in az1 az2; do
+    ovn_as $az
+    wait_for_ports_up
+    check ovn-nbctl --wait=hv sync
+done
+
+# hv1 tunnels only what pa receives with wa's tag, without the tag, with wa's
+# key as the logical input port.
+wire_encap() {
+    as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | \
+        grep 'priority=151'
+}
+OVS_WAIT_UNTIL([wire_encap],
+    [as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG])
+AT_CHECK([wire_encap | grep -c 'dl_vlan=10'], [0], [1
+])
+AT_CHECK([wire_encap | grep -cE 'strip_vlan.*0x5->(reg14|NXM_NX_REG14)'],
+         [0], [1
+])
+
+tag() {
+    printf '8100%04x' $1
+}
+ab=aabbccddeeff00000000000a
+ba=00000000000aaabbccddeeff
+data=08000001020304050607
+
+# Untagged frames and frames with another tag are the parent's own.
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$data
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 11)$data
+
+# Frames cross the wire in both directions: the tag comes off onto the
+# tunnel and back on off it.
+as hv1 ovs-appctl netdev-dummy/receive pa $ab$(tag 10)$data
+as hv2 ovs-appctl netdev-dummy/receive wb $ba$data
+echo $ab$data > wb.expected
+echo $ba$(tag 10)$data > pa.expected
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [wb.expected])
+OVN_CHECK_PACKETS([hv1/pa-tx.pcap], [pa.expected])
+
+OVN_CLEANUP_SBOX([hv1])
+OVN_CLEANUP_SBOX([hv2])
+OVN_CLEANUP_AZ([az1])
+OVN_CLEANUP_AZ([az2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- ACLs, load balancers and other wires on the switch])
+AT_KEYWORDS([wire])
+CHECK_SCAPY
+ovn_start
+
+# wa on hv1 and wb on hv2 are one wire, wx and wy, both on hv1, another.  The
+# logical switch also has two VIFs, stateful ACLs and a load balancer, and
+# every port is in a port group that has an ACL.  None of these act on what a
+# wire carries.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 wa -- lsp-set-type wa wire peer=wb
+check ovn-nbctl lsp-add sw0 wb -- lsp-set-type wb wire peer=wa
+check ovn-nbctl lsp-add sw0 wx -- lsp-set-type wx wire peer=wy
+check ovn-nbctl lsp-add sw0 wy -- lsp-set-type wy wire peer=wx
+check ovn-nbctl lsp-add sw0 vif1 -- \
+    lsp-set-addresses vif1 "f0:00:00:00:00:01 192.168.1.1"
+check ovn-nbctl lsp-add sw0 vif2 -- \
+    lsp-set-addresses vif2 "f0:00:00:00:00:02 192.168.1.2"
+check ovn-nbctl pg-add pg0 wa wb wx wy vif1 vif2
+check ovn-nbctl acl-add sw0 from-lport 1001 ip4 allow-related
+check ovn-nbctl acl-add sw0 from-lport 1002 'ip4.dst == 10.0.0.2' drop
+check ovn-nbctl acl-add sw0 to-lport 1002 'ip4.dst == 10.0.0.2' drop
+check ovn-nbctl --type=port-group acl-add pg0 from-lport 1003 \
+    'tcp.dst == 22' drop
+check ovn-nbctl lb-add lb0 10.0.0.3:80 192.168.1.2:8080 tcp
+check ovn-nbctl ls-lb-add sw0 lb0
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 wa
+add_port hv1 wx
+add_port hv1 wy
+add_port hv1 vif1
+add_port hv2 wb
+add_port hv2 vif2
+
+OVN_POPULATE_ARP
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+for p in wa wb wx wy vif1 vif2; do
+    : > $p.expected
+done
+
+tcp() {
+    fmt_pkt "Ether(dst='$1', src='$2')/IP(src='$3', dst='$4')/ \
+             TCP(sport=1234, dport=$5)"
+}
+
+# The ACLs drop traffic to 10.0.0.2 and to TCP port 22, and the load balancer
+# would rewrite traffic to 10.0.0.3:80.  Each wire carries all of it unchanged
+# in both directions, and only to its own peer.
+for dst in "10.0.0.2 80" "10.0.0.3 80" "10.0.0.4 22"; do
+    for pair in "hv1 wa hv2 wb" "hv1 wx hv1 wy"; do
+        set -- $pair $dst
+        pkt=$(tcp 00:00:00:00:00:b0 00:00:00:00:00:a0 10.0.0.1 $5 $6)
+        as $1 ovs-appctl netdev-dummy/receive $2 $pkt
+        echo $pkt >> $4.expected
+        pkt=$(tcp 00:00:00:00:00:a0 00:00:00:00:00:b0 $5 10.0.0.1 $6)
+        as $3 ovs-appctl netdev-dummy/receive $4 $pkt
+        echo $pkt >> $2.expected
+    done
+done
+
+# The same ACLs and load balancer act on the VIFs: traffic to 10.0.0.2 and to
+# port 22 is dropped, traffic to the VIP reaches the backend, and other traffic
+# passes.
+send_vif() {
+    as hv1 ovs-appctl netdev-dummy/receive vif1 \
+        $(tcp f0:00:00:00:00:02 f0:00:00:00:00:01 192.168.1.1 $1 $2)
+}
+send_vif 10.0.0.2 80
+send_vif 192.168.1.2 22
+send_vif 10.0.0.3 80
+tcp f0:00:00:00:00:02 f0:00:00:00:00:01 192.168.1.1 192.168.1.2 8080 \
+    >> vif2.expected
+send_vif 192.168.1.2 80
+tcp f0:00:00:00:00:02 f0:00:00:00:00:01 192.168.1.1 192.168.1.2 80 \
+    >> vif2.expected
+
+# A broadcast from a VIF floods to the other VIF and to no wire.
+flood=fffffffffffff0000000000108060001080006040001\
+f00000000001c0a80101000000000000c0a80163
+as hv1 ovs-appctl netdev-dummy/receive vif1 $flood
+echo $flood >> vif2.expected
+
+for p in "hv1 wa" "hv2 wb" "hv1 wx" "hv1 wy" "hv1 vif1" "hv2 vif2"; do
+    set -- $p
+    OVN_CHECK_PACKETS([$1/$2-tx.pcap], [$2.expected])
+done
+
+CHECK_FLOWS_AFTER_RECOMPUTE([hv1], [hv1])
+CHECK_FLOWS_AFTER_RECOMPUTE([hv2], [hv2])
+
+OVN_CLEANUP([hv1], [hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- changes to a wire between availability zones])
+AT_KEYWORDS([wire])
+
+# wa in az1 on hv1 is a wire to port key 1 on hv2 in az2.  In az2, wb (key 1)
+# and wc (key 2) on hv2 are both wires to wa (key 1).  Each zone also has a
+# VIF.  az1 does not have hv2 as a remote chassis yet.
+ovn_start az1
+ovn_start az2
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    check ovs-vsctl set open . external_ids:ovn-is-interconn=true
+    ovn_az_attach az$i n1 br-phys 192.168.0.$i
+done
+add_remote_hv2() {
+    check ovn_as az1 ovn-sbctl chassis-add hv2 geneve 192.168.0.2 -- \
+        set chassis hv2 other_config:is-remote=true
+}
+check ovn_as az2 ovn-sbctl chassis-add hv1 geneve 192.168.0.1 -- \
+    set chassis hv1 other_config:is-remote=true
+
+ovn_as az1
+check ovn-nbctl ls-add sw0 -- \
+    set logical_switch sw0 other_config:requested-tnl-key=100
+check ovn-nbctl lsp-add sw0 wa -- lsp-set-type wa wire -- \
+    set logical_switch_port wa options:requested-tnl-key=1 \
+    options:peer-chassis=hv2 options:peer-tunnel-key=1
+check ovn-nbctl lsp-add sw0 va -- \
+    lsp-set-addresses va "f0:00:00:00:00:01 192.168.1.1"
+ovn_as az2
+check ovn-nbctl ls-add sw0 -- \
+    set logical_switch sw0 other_config:requested-tnl-key=100
+for p in "wb 1" "wc 2"; do
+    set -- $p
+    check ovn-nbctl lsp-add sw0 $1 -- lsp-set-type $1 wire -- \
+        set logical_switch_port $1 options:requested-tnl-key=$2 \
+        options:peer-chassis=hv1 options:peer-tunnel-key=1
+done
+check ovn-nbctl lsp-add sw0 vb -- \
+    lsp-set-addresses vb "f0:00:00:00:00:02 192.168.1.2"
+
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 wa
+add_port hv1 wl
+add_port hv1 va
+add_port hv2 wb
+add_port hv2 wc
+add_port hv2 vb
+
+OVN_POPULATE_ARP
+for az in az1 az2; do
+    ovn_as $az
+    wait_for_ports_up
+    check ovn-nbctl --wait=hv sync
+done
+for p in wa wb wc wl va vb; do
+    : > $p.expected
+done
+
+wire_encap() {
+    as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | \
+        grep 'priority=151'
+}
+# The loopback drop for port key 1 of sw0 on hv1, which a remote wire lacks.
+loopback_drop() {
+    as hv1 ovs-ofctl dump-flows br-int table=OFTABLE_CHECK_LOOPBACK | \
+        grep 'priority=100' | grep -E 'reg14=0x1[[, ]]' | \
+        grep -E 'reg15=0x1[[, ]]' | grep -E 'metadata=0x64[[, ]]'
+}
+check_hv1() {
+    ovn_as az1
+    CHECK_FLOWS_AFTER_RECOMPUTE([hv1], [hv1])
+}
+check_packets() {
+    for p in "hv1 wa" "hv1 wl" "hv1 va" "hv2 wb" "hv2 wc" "hv2 vb"; do
+        set -- $p
+        OVN_CHECK_PACKETS([$1/$2-tx.pcap], [$2.expected])
+    done
+}
+send() {
+    as $1 ovs-appctl netdev-dummy/receive $2 $3
+}
+
+ab=aabbccddeeff00000000000a08000001020304050607
+ba=000000000000aabbccddeeff08000001020304050607
+vlan=aabbccddeeff00000000000a810000640800000102030405
+flood=ffffffffffff00000000000a08060001080006040001\
+00000000000ac0a8010a000000000000c0a80163
+
+# Without a tunnel to hv2, wa has no tunnel flow and drops what it receives.
+OVS_WAIT_UNTIL([grep -q 'Wire port wa: no Geneve tunnel to peer chassis hv2' \
+                    hv1/ovn-controller.log])
+AT_CHECK([wire_encap], [1])
+send hv1 wa $ab
+send hv1 wa $flood
+
+# Once az1 has hv2, the wire works in both directions, VLAN tags included.
+# Adding a chassis has no --wait=hv, so flush the datapath flows that dropped
+# wa's frames before OVS revalidates them.
+add_remote_hv2
+OVS_WAIT_UNTIL([wire_encap], [as hv1 ovs-ofctl dump-flows br-int])
+check as hv1 ovs-appctl revalidator/purge
+AT_CHECK([loopback_drop], [1])
+send hv1 wa $ab
+send hv1 wa $vlan
+send hv2 wb $ba
+echo $ab >> wb.expected
+echo $vlan >> wb.expected
+echo $ba >> wa.expected
+check_packets
+check_hv1
+
+# A new peer-tunnel-key sends wa's frames to wc instead, and wc reaches wa.
+ovn_as az1 check ovn-nbctl --wait=hv set logical_switch_port wa \
+    options:peer-tunnel-key=2
+send hv1 wa $ab
+send hv2 wc $ba
+echo $ab >> wc.expected
+echo $ba >> wa.expected
+check_packets
+check_hv1
+
+# Make wa a wire to wl on the same chassis: the tunnel flow goes, the loopback
+# drop comes back, and frames stay on hv1.
+ovn_as az1 check ovn-nbctl lsp-add sw0 wl -- lsp-set-type wl wire peer=wa -- \
+    set logical_switch_port wa peer=wl -- \
+    remove logical_switch_port wa options peer-chassis peer-tunnel-key
+ovn_as az1 wait_for_ports_up wl
+ovn_as az1 check ovn-nbctl --wait=hv sync
+OVS_WAIT_WHILE([wire_encap])
+OVS_WAIT_UNTIL([loopback_drop])
+send hv1 wa $ab
+send hv1 wl $ba
+echo $ab >> wl.expected
+echo $ba >> wa.expected
+check_packets
+check_hv1
+
+# Make it a wire to wb again, whose key equals wa's.
+ovn_as az1 check ovn-nbctl --wait=hv lsp-del wl -- \
+    clear logical_switch_port wa peer -- \
+    set logical_switch_port wa options:peer-chassis=hv2 \
+    options:peer-tunnel-key=1
+OVS_WAIT_UNTIL([wire_encap])
+OVS_WAIT_WHILE([loopback_drop])
+send hv1 wa $ab
+send hv2 wb $ba
+echo $ab >> wb.expected
+echo $ba >> wa.expected
+check_packets
+check_hv1
+
+# Removing hv2 removes the tunnel flow, and wa drops what it receives again.
+check ovn_as az1 ovn-sbctl chassis-del hv2
+OVS_WAIT_WHILE([wire_encap])
+send hv1 wa $ab
+send hv1 wa $flood
+check_hv1
+
+# Adding it back restores the wire.  Only the frames sent after that arrive,
+# and none of the dropped frames reached a VIF.
+add_remote_hv2
+OVS_WAIT_UNTIL([wire_encap])
+check as hv1 ovs-appctl revalidator/purge
+send hv1 wa $ab
+send hv2 wb $ba
+echo $ab >> wb.expected
+echo $ba >> wa.expected
+check_packets
+check_hv1
+
+OVN_CLEANUP_SBOX([hv1], ["/no Geneve tunnel to peer chassis/d"])
+OVN_CLEANUP_SBOX([hv2])
+OVN_CLEANUP_AZ([az1])
+OVN_CLEANUP_AZ([az2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([wire -- flow-based tunnels between availability zones])
+AT_KEYWORDS([wire])
+
+# The wire of "wire -- dataplane between availability zones", with flow-based
+# tunnels on both chassis.  These have no tunnel port per chassis, so neither
+# end gets a tunnel flow, and each drops what it receives rather than passing
+# it to its logical switch.
+ovn_start az1
+ovn_start az2
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    check ovs-vsctl set open . external_ids:ovn-is-interconn=true \
+        external_ids:ovn-enable-flow-based-tunnels=true
+    ovn_az_attach az$i n1 br-phys 192.168.0.$i
+done
+check ovn_as az1 ovn-sbctl chassis-add hv2 geneve 192.168.0.2 -- \
+    set chassis hv2 other_config:is-remote=true
+check ovn_as az2 ovn-sbctl chassis-add hv1 geneve 192.168.0.1 -- \
+    set chassis hv1 other_config:is-remote=true
+
+add_wire() {
+    ovn_as $1
+    check ovn-nbctl ls-add sw0 -- \
+        set logical_switch sw0 other_config:requested-tnl-key=100
+    check ovn-nbctl lsp-add sw0 $2 -- lsp-set-type $2 wire -- \
+        set logical_switch_port $2 options:requested-tnl-key=1 \
+        options:peer-chassis=$3 options:peer-tunnel-key=1
+    check ovn-nbctl lsp-add sw0 v$2 -- \
+        lsp-set-addresses v$2 "f0:00:00:00:00:0$4 192.168.1.$4"
+}
+add_wire az1 wa hv2 1
+add_wire az2 wb hv1 2
+ovn_as az1 check ovn-nbctl lsp-add sw0 vx -- \
+    lsp-set-addresses vx "f0:00:00:00:00:03 192.168.1.3"
+
+add_port() {
+    as $1 check ovs-vsctl add-port br-int $2 -- \
+        set Interface $2 external-ids:iface-id=$2 \
+        options:tx_pcap=$1/$2-tx.pcap options:rxq_pcap=$1/$2-rx.pcap
+}
+add_port hv1 wa
+add_port hv1 vwa
+add_port hv1 vx
+add_port hv2 wb
+add_port hv2 vwb
+
+OVN_POPULATE_ARP
+for az in az1 az2; do
+    ovn_as $az
+    wait_for_ports_up
+    check ovn-nbctl --wait=hv sync
+done
+
+for hv in hv1 hv2; do
+    OVS_WAIT_UNTIL([grep -q 'Wire port w.: no Geneve tunnel to peer chassis' \
+                        $hv/ovn-controller.log])
+    AT_CHECK([as $hv ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | \
+              grep -c 'priority=151'], [1], [0
+])
+done
+
+ab=aabbccddeeff00000000000a08000001020304050607
+ba=000000000000aabbccddeeff08000001020304050607
+flood=ffffffffffff00000000000a08060001080006040001\
+00000000000ac0a8010a000000000000c0a80163
+as hv1 ovs-appctl netdev-dummy/receive wa $ab
+as hv1 ovs-appctl netdev-dummy/receive wa $flood
+as hv2 ovs-appctl netdev-dummy/receive wb $ba
+
+# A broadcast from a VIF still floods to the other VIF.
+vflood=fffffffffffff0000000000108060001080006040001\
+f00000000001c0a80101000000000000c0a80163
+as hv1 ovs-appctl netdev-dummy/receive vwa $vflood
+echo $vflood > vx.expected
+: > empty.expected
+OVN_CHECK_PACKETS([hv1/vx-tx.pcap], [vx.expected])
+OVN_CHECK_PACKETS([hv1/wa-tx.pcap], [empty.expected])
+OVN_CHECK_PACKETS([hv2/wb-tx.pcap], [empty.expected])
+OVN_CHECK_PACKETS([hv1/vwa-tx.pcap], [empty.expected])
+OVN_CHECK_PACKETS([hv2/vwb-tx.pcap], [empty.expected])
+
+OVN_CLEANUP_SBOX([hv1], ["/no Geneve tunnel to peer chassis/d"])
+OVN_CLEANUP_SBOX([hv2], ["/no Geneve tunnel to peer chassis/d"])
+OVN_CLEANUP_AZ([az1])
+OVN_CLEANUP_AZ([az2])
+AT_CLEANUP
+])

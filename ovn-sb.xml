@@ -4081,6 +4081,20 @@ tcp.flags = RST;
         Default: <code>true</code>.
       </column>
 
+      <column name="options" key="peer-chassis">
+        Set by <code>ovn-northd</code> for an enabled <code>wire</code>
+        logical switch port whose peer is in another availability zone, from
+        <ref table="Logical_Switch_Port" column="options" key="peer-chassis"
+        db="OVN_Northbound"/>.  <code>ovn-controller</code> tunnels every frame
+        received on the port to this chassis, without running the logical
+        pipeline.
+      </column>
+
+      <column name="options" key="peer-tunnel-key">
+        Set together with <ref column="options" key="peer-chassis"/>.  The
+        logical output port of the frames tunneled to the peer chassis.
+      </column>
+
     </group>
 
     <group title="Distributed Gateway Port Options">

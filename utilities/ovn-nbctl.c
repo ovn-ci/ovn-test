@@ -1942,9 +1942,9 @@ nbctl_lsp_set_type(struct ctl_context *ctx)
         return;
     }
     if (ovn_is_known_nb_lsp_type(type)) {
-        if (peer && strcmp(type, "switch")) {
+        if (peer && strcmp(type, "switch") && strcmp(type, "wire")) {
             ctl_error(ctx, "Peer can only be set for a logical switch port "
-                           "with type 'switch'.");
+                           "with type 'switch' or 'wire'.");
             return;
         }
         nbrec_logical_switch_port_set_type(lsp, type);

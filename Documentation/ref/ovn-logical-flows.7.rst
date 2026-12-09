@@ -40,6 +40,15 @@ Ingress Table 1: Admission Control and Ingress Port Security check
 
 Ingress table 1 contains these logical flows:
 
+- For each logical port *P* of type ``wire``, a priority 130 flow that matches
+  ``inport == P``.  If *P* is enabled and its peer *Q* is a ``wire`` port on
+  the same logical switch whose peer is *P*, and neither port is misconfigured,
+  the action is ``outport = Q; output;``, which skips the rest of the ingress
+  pipeline.  Otherwise the action drops the packet.  ``ovn-controller`` sends
+  the traffic of an enabled ``wire`` port whose peer is in another
+  availability zone straight to the peer chassis, so it reaches this flow only
+  while there is no tunnel to that chassis.
+
 - Priority 100 flows to drop packets with VLAN tags or multicast Ethernet source
   addresses.
 
@@ -1676,6 +1685,11 @@ This is similar to ingress table :ref:`Lookup MAC address learning table
 happening for ports with type ``remote`` whose port security is disabled and
 'unknown' address set.  This stage facilitates MAC learning on a transit switch
 connecting multiple availability zones.
+
+For each logical port *P* of type ``wire``, a priority 130 flow matches
+``outport == P``.  If *P* is enabled and has a usable peer, the action is
+``output;``, which skips the rest of the egress pipeline.  Otherwise the action
+drops the packet.
 
 .. _ls-out-1:
 

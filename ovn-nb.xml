@@ -1306,6 +1306,51 @@
             A port to a logical switch on a VTEP gateway.
           </dd>
 
+          <dt><code>wire</code></dt>
+          <dd>
+            <p>
+              One end of a point-to-point link.  Every frame received on a
+              <code>wire</code> port is sent to its peer, whatever its
+              destination address, and no other port of the logical switch
+              can send to it.  A wire is not part of the logical switch's
+              broadcast domain, and its traffic bypasses the rest of the
+              logical switch pipeline, including ACLs, load balancers, MAC
+              learning and ARP/ND responders.  Many wires can share one
+              logical switch.
+            </p>
+
+            <p>
+              The peer, named in <ref column="peer"/>, is either another
+              <code>wire</code> port on the same logical switch whose
+              <ref column="peer"/> names this port, or, when
+              <ref column="options" key="peer-chassis"/> is set, a port in
+              another availability zone.  A disabled wire (see
+              <ref column="enabled"/>) drops traffic in both directions.
+            </p>
+
+            <p>
+              A wire can sit behind a parent port, like a container inside a
+              VM: with <ref column="parent_name"/> and
+              <ref column="tag_request"/> set, its frames arrive on and leave
+              through the parent's interface with the VLAN tag in
+              <ref column="tag"/>.  The tag does not cross the wire.  The
+              parent must not itself be a wire.
+            </p>
+
+            <p>
+              A wire drops all its traffic if its peer cannot be resolved,
+              if it has neither <ref column="peer"/> nor
+              <ref column="options" key="peer-chassis"/>, if it has
+              <ref column="addresses"/> or <ref column="port_security"/> set,
+              or if it has only one of <ref column="parent_name"/> and
+              <ref column="tag_request"/>.
+              A wire whose peer is on the same logical switch also drops all
+              its traffic if the logical switch has a <code>localnet</code>
+              port: its two ends may be on different chassis, and its traffic
+              must then cross the overlay.
+            </p>
+          </dd>
+
           <dt><code>external</code></dt>
           <dd>
             <p>
@@ -1570,6 +1615,47 @@
           defined chassis will connect this logical port to the physical network.
         </column>
 
+      </group>
+
+      <group title="Options for wire ports">
+        <p>
+          These options apply to a <code>wire</code> port whose peer is in
+          another availability zone.  The CMS assigns the tunnel keys: the
+          logical switch must have the same tunnel key in both zones (see
+          <ref table="Logical_Switch" column="other_config"/>
+          <code>requested-tnl-key</code>).  The port tunnel keys of the two
+          ends are independent and may be equal.
+        </p>
+
+        <column name="options" key="peer-chassis">
+          <p>
+            The chassis that hosts the peer.  <code>ovn-controller</code>
+            tunnels every frame received on this port to that chassis over
+            Geneve, so the chassis must be in the local Southbound database
+            with a Geneve encapsulation, and the chassis that hosts this port
+            must have a tunnel to it.  A chassis of another availability zone
+            is there when the CMS manages the interconnection itself, with
+            <code>other_config:is-remote=true</code>; with
+            <code>ovn-ic</code>, only gateway chassis are.
+            <code>ovn-controller</code> creates tunnels to such a chassis only
+            if the local chassis has
+            <code>external_ids:ovn-is-interconn=true</code> in the Open_vSwitch
+            database.
+          </p>
+
+          <p>
+            Until the tunnel exists, the port drops the frames it receives.
+            Flow-based tunnels
+            (<code>external_ids:ovn-enable-flow-based-tunnels</code>) are not
+            supported.
+          </p>
+        </column>
+
+        <column name="options" key="peer-tunnel-key"
+            type='{"type": "integer", "minInteger": 1, "maxInteger": 32767}'>
+          Required with <ref column="options" key="peer-chassis"/>.  The
+          tunnel key of the peer port in its own availability zone.
+        </column>
       </group>
 
       <group title="Options for vtep ports">
@@ -2275,6 +2361,14 @@
       <p>
         For a switch port used to connect two logical switches, this
         identifies the other switch port in the pair by <ref column="name"/>.
+      </p>
+
+      <p>
+        For a <code>wire</code> port, this names its peer, a
+        <code>wire</code> port on the same logical switch.  For a peer in
+        another availability zone, which <ref column="options"
+        key="peer-chassis"/> identifies, this column is optional and
+        informational.
       </p>
 
       <p>

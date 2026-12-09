@@ -1132,6 +1132,7 @@ ovn_port_set_nb(struct ovn_port *op,
     if (nbsp) {
         op->lsp_can_be_inc_processed = lsp_can_be_inc_processed(nbsp);
     }
+    op->lsp_is_wire = nbsp && lsp_is_wire(nbsp);
     op->nbrp = nbrp;
     init_mcast_port_info(&op->mcast_info, op->nbsp, op->nbrp);
 }
@@ -1333,7 +1334,11 @@ lsp_is_type_changed(const struct sbrec_port_binding *sb,
         return false;
     }
 
-    if (!sb->type[0] && !nbsp->type[0]) {
+    /* A wire is realized with an empty SB type.  A change between a wire and
+     * a VIF is detected through ovn_port's 'lsp_is_wire'. */
+    const char *nb_type = lsp_is_wire(nbsp) ? "" : nbsp->type;
+
+    if (!sb->type[0] && !nb_type[0]) {
         /* Two "VIF's" interface make sure both have parent_port
          * or mirror_port set or both have parent_port/mirror_port
          * unset, otherwisre they are different ports type.
@@ -1349,13 +1354,13 @@ lsp_is_type_changed(const struct sbrec_port_binding *sb,
 
     /* Cover cases where port changed to/from virtual port */
     if (!strcmp(sb->type, "virtual") ||
-                !strcmp(nbsp->type, "virtual")) {
+                !strcmp(nb_type, "virtual")) {
         *update_sbrec = true;
     }
 
     /* Both lports are not "VIF's" it is safe to use strcmp. */
-    if (sb->type[0] && nbsp->type[0]) {
-        return strcmp(sb->type, nbsp->type);
+    if (sb->type[0] && nb_type[0]) {
+        return strcmp(sb->type, nb_type);
     }
 
     return true;
@@ -1614,6 +1619,136 @@ create_mirror_port(struct ovn_port *op, struct hmap *ports,
     op->has_attached_lport_mirror = true;
 clear:
     free(mp_name);
+}
+
+/* "wire" logical switch ports.
+ *
+ * A wire forwards every frame it receives to its peer, and only its peer can
+ * send to it.  Without options:peer-chassis the peer is another wire on the
+ * same logical switch that names this port back (a local wire).  With it, the
+ * peer is a port in another availability zone, reached through a tunnel to
+ * that chassis and identified by options:peer-tunnel-key (a remote wire); the
+ * 'peer' column is then informational. */
+
+/* Largest unicast logical port tunnel key. */
+#define WIRE_MAX_PEER_TUNNEL_KEY (OVN_MIN_MULTICAST - 1)
+
+/* Returns options:peer-tunnel-key of wire 'nbsp', or 0 if it is missing or
+ * out of range. */
+static uint32_t
+wire_peer_tunnel_key(const struct nbrec_logical_switch_port *nbsp)
+{
+    const char *s = smap_get(&nbsp->options, "peer-tunnel-key");
+    unsigned int key;
+
+    if (!s || !str_to_uint(s, 10, &key) || !key
+        || key > WIRE_MAX_PEER_TUNNEL_KEY) {
+        return 0;
+    }
+    return key;
+}
+
+/* Returns a description of what makes wire 'nbsp' unusable on its own, or
+ * NULL if nothing does. */
+static const char *
+wire_config_error(const struct nbrec_logical_switch_port *nbsp)
+{
+    if (nbsp->n_addresses || nbsp->n_port_security) {
+        return "it has addresses or port_security";
+    }
+    if (!(nbsp->parent_name && nbsp->parent_name[0]) != !nbsp->tag_request) {
+        return "it has only one of parent_name and tag_request";
+    }
+    if (smap_get(&nbsp->options, "peer-chassis")) {
+        if (!wire_peer_tunnel_key(nbsp)) {
+            return "options:peer-tunnel-key is missing or invalid";
+        }
+    } else if (!nbsp->peer || !nbsp->peer[0]) {
+        return "it has no peer";
+    } else if (!strcmp(nbsp->peer, nbsp->name)) {
+        return "it is its own peer";
+    }
+    return NULL;
+}
+
+/* Returns true if 'nbsp' is a wire behind a parent port with a requested,
+ * nonzero tag, which needs no tag allocation. */
+static bool
+wire_has_requested_tag(const struct nbrec_logical_switch_port *nbsp)
+{
+    return lsp_is_wire(nbsp) && nbsp->parent_name && nbsp->parent_name[0]
+           && nbsp->tag_request && *nbsp->tag_request;
+}
+
+/* Copies the requested tag of such a wire to 'tag', as a recompute does. */
+static void
+wire_sync_tag(const struct nbrec_logical_switch_port *nbsp)
+{
+    if (wire_has_requested_tag(nbsp)
+        && (!nbsp->tag || *nbsp->tag != *nbsp->tag_request)) {
+        nbrec_logical_switch_port_set_tag(nbsp, nbsp->tag_request, 1);
+    }
+}
+
+/* Logs what makes wire 'op' unusable on its own, if anything does. */
+static void
+wire_log_config_error(const struct ovn_port *op)
+{
+    const char *error = wire_config_error(op->nbsp);
+    if (!error && !smap_get(&op->nbsp->options, "peer-chassis")
+        && ls_has_localnet_port(op->od)) {
+        error = "its logical switch has a localnet port";
+    }
+    if (error) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+        VLOG_WARN_RL(&rl, "Bad configuration: wire port '%s' drops all "
+                     "traffic because %s", op->key, error);
+    }
+}
+
+/* Returns true if 'nbsp' is a usable remote wire. */
+static bool
+wire_is_remote(const struct nbrec_logical_switch_port *nbsp)
+{
+    return lsp_is_wire(nbsp) && smap_get(&nbsp->options, "peer-chassis")
+           && !wire_config_error(nbsp);
+}
+
+/* Returns true if 'nbsp' can be one end of a local wire. */
+static bool
+wire_can_be_local(const struct nbrec_logical_switch_port *nbsp)
+{
+    return lsp_is_wire(nbsp) && !smap_get(&nbsp->options, "peer-chassis")
+           && !wire_config_error(nbsp);
+}
+
+/* Returns true if 'op' and 'peer' are the two ends of a local wire.  A local
+ * wire whose ends are on different chassis must cross the overlay: on a
+ * logical switch with a localnet port, ovn-controller would send its traffic
+ * to the localnet port instead. */
+static bool
+wire_local_peers(const struct ovn_port *op, const struct ovn_port *peer)
+{
+    return peer && peer != op && op->nbsp && peer->nbsp
+           && op->od == peer->od && !ls_has_localnet_port(op->od)
+           && wire_can_be_local(op->nbsp) && wire_can_be_local(peer->nbsp)
+           && !strcmp(op->nbsp->peer, peer->key)
+           && !strcmp(peer->nbsp->peer, op->key);
+}
+
+/* Links local wire 'op' with its peer in 'ports', if they are the two ends of
+ * a local wire.  Returns the peer, or NULL. */
+static struct ovn_port *
+wire_link_peer(const struct hmap *ports, struct ovn_port *op)
+{
+    struct ovn_port *peer = op->nbsp->peer
+                            ? ovn_port_find(ports, op->nbsp->peer) : NULL;
+    if (!wire_local_peers(op, peer)) {
+        return NULL;
+    }
+    op->peer = peer;
+    peer->peer = op;
+    return peer;
 }
 
 static struct ovn_port *
@@ -2005,6 +2140,11 @@ join_logical_ports(const struct sbrec_port_binding_table *sbrec_pb_table,
             }
 
             op->peer = peer;
+        } else if (op->nbsp && lsp_is_wire(op->nbsp)) {
+            wire_log_config_error(op);
+            if (!op->peer) {
+                wire_link_peer(ports, op);
+            }
         } else if (op->nbrp && op->nbrp->peer && !is_cr_port(op)) {
             struct ovn_port *peer = ovn_port_find(ports, op->nbrp->peer);
             if (peer) {
@@ -2887,6 +3027,14 @@ ovn_port_update_sbrec(struct ovsdb_idl_txn *ovnsb_txn,
 
             smap_clone(&options, &op->nbsp->options);
 
+            /* ovn-controller tunnels a remote wire's traffic to
+             * options:peer-chassis.  Publish these options only for an
+             * enabled, usable remote wire. */
+            if (!wire_is_remote(op->nbsp) || !lsp_is_enabled(op->nbsp)) {
+                smap_remove(&options, "peer-chassis");
+                smap_remove(&options, "peer-tunnel-key");
+            }
+
             if (queue_id) {
                 if (ls_has_localnet_port(op->od)) {
                     struct ovn_port *port = vector_get(&op->od->localnet_ports,
@@ -2965,7 +3113,10 @@ ovn_port_update_sbrec(struct ovsdb_idl_txn *ovnsb_txn,
 
             sbrec_port_binding_set_options(op->sb, &options);
             smap_destroy(&options);
-            if (lsp_is_switch(op->nbsp)) {
+            if (lsp_is_wire(op->nbsp)) {
+                /* ovn-controller binds a wire like a VIF. */
+                sbrec_port_binding_set_type(op->sb, "");
+            } else if (lsp_is_switch(op->nbsp)) {
                 sbrec_port_binding_set_type(op->sb, "patch");
             } else if (ovn_is_known_nb_lsp_type(op->nbsp->type)) {
                 sbrec_port_binding_set_type(op->sb, op->nbsp->type);
@@ -4562,8 +4713,12 @@ build_ports(struct ovsdb_idl_txn *ovnsb_txn,
         ovs_list_remove(&op->list);
     }
 
-    /* Add southbound record for each unmatched northbound record. */
+    /* Add southbound record for each unmatched northbound record.  A wire
+     * behind a parent port needs its tag before ovn-controller can bind it. */
     LIST_FOR_EACH_SAFE (op, list, &nb_only) {
+        if (op->nbsp && lsp_is_wire(op->nbsp)) {
+            tag_alloc_create_new_tag(&tag_alloc_table, op->nbsp);
+        }
         op->sb = sbrec_port_binding_insert(ovnsb_txn);
         ovn_port_update_sbrec(ovnsb_txn, sbrec_chassis_by_name,
                               sbrec_chassis_by_hostname,
@@ -4721,14 +4876,14 @@ destroy_northd_tracked_data(struct northd_data *nd)
 static bool
 lsp_can_be_inc_processed(const struct nbrec_logical_switch_port *nbsp)
 {
-    /* Support only normal VIF and remote ports for now. */
-    if (nbsp->type[0] && !lsp_is_remote(nbsp)) {
+    /* Support only normal VIF, remote and wire ports for now. */
+    if (nbsp->type[0] && !lsp_is_remote(nbsp) && !lsp_is_wire(nbsp)) {
         return false;
     }
 
     /* Tag allocation is not supported for now. */
-    if ((nbsp->parent_name && nbsp->parent_name[0]) || nbsp->tag ||
-        nbsp->tag_request) {
+    if (((nbsp->parent_name && nbsp->parent_name[0]) || nbsp->tag ||
+         nbsp->tag_request) && !wire_has_requested_tag(nbsp)) {
         return false;
     }
 
@@ -5051,6 +5206,11 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
 
     struct ovs_list existing_virtual_ports;
 
+    /* Wires created or updated here, to link to their peers once every port
+     * change is applied, and ports whose wire link changed. */
+    struct hmapx changed_wires = HMAPX_INITIALIZER(&changed_wires);
+    struct hmapx relinked_wires = HMAPX_INITIALIZER(&relinked_wires);
+
     ovs_list_init(&existing_virtual_ports);
     HMAP_FOR_EACH (op, dp_node, &od->ports) {
         op->visited = false;
@@ -5067,6 +5227,7 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                 if (!lsp_can_be_inc_processed(new_nbsp)) {
                     goto fail;
                 }
+                wire_sync_tag(new_nbsp);
                 op = ls_port_create(ovnsb_idl_txn, &nd->ls_ports,
                                     new_nbsp->name, new_nbsp, od,
                                     ni->sbrec_mirror_table,
@@ -5077,9 +5238,16 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                     goto fail;
                 }
                 add_op_to_northd_tracked_ports(&trk_lsps->created, op);
+                if (op->lsp_is_wire) {
+                    hmapx_add(&changed_wires, op);
+                }
             } else if (ls_port_has_changed(new_nbsp)) {
                 /* Existing port updated */
                 bool temp = false;
+                if (op->lsp_is_wire != lsp_is_wire(new_nbsp)) {
+                    /* A wire and a VIF have the same SB type. */
+                    goto fail;
+                }
                 if (lsp_is_type_changed(op->sb, new_nbsp, &temp) ||
                     !op->lsp_can_be_inc_processed ||
                     !lsp_can_be_inc_processed(new_nbsp)) {
@@ -5110,7 +5278,17 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                     continue;
                 }
 
+                if (op->lsp_is_wire) {
+                    if (op->peer) {
+                        hmapx_add(&relinked_wires, op->peer);
+                        op->peer->peer = NULL;
+                        op->peer = NULL;
+                    }
+                    hmapx_add(&changed_wires, op);
+                }
+
                 uint32_t old_tunnel_key = op->tunnel_key;
+                wire_sync_tag(new_nbsp);
                 if (!ls_port_reinit(op, ovnsb_idl_txn,
                                     new_nbsp,
                                     od, sb, ni->sbrec_mirror_table,
@@ -5157,6 +5335,11 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
                  * resolved; fall back to recompute. */
                 goto fail;
             }
+            if (op->lsp_is_wire && op->peer) {
+                hmapx_add(&relinked_wires, op->peer);
+                op->peer->peer = NULL;
+                op->peer = NULL;
+            }
             add_op_to_northd_tracked_ports(&trk_lsps->deleted, op);
             hmap_remove(&nd->ls_ports, &op->key_node);
             hmap_remove(&od->ports, &op->dp_node);
@@ -5172,6 +5355,29 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
             }
         }
     }
+
+    /* Link the created and updated wires to their peers, and regenerate the
+     * lflows of every other wire whose link changed. */
+    struct hmapx_node *wire_node;
+    HMAPX_FOR_EACH (wire_node, &changed_wires) {
+        op = wire_node->data;
+        wire_log_config_error(op);
+        if (!op->peer) {
+            struct ovn_port *peer = wire_link_peer(&nd->ls_ports, op);
+            if (peer) {
+                hmapx_add(&relinked_wires, peer);
+            }
+        }
+    }
+    HMAPX_FOR_EACH (wire_node, &relinked_wires) {
+        op = wire_node->data;
+        if (!hmapx_contains(&trk_lsps->created, op)
+            && !hmapx_contains(&trk_lsps->deleted, op)) {
+            add_op_to_northd_tracked_ports(&trk_lsps->updated, op);
+        }
+    }
+    hmapx_destroy(&changed_wires);
+    hmapx_destroy(&relinked_wires);
 
     bool ls_has_only_router_ports = (!vector_is_empty(&od->router_ports)
             && (vector_len(&od->router_ports)  == hmap_count(&od->ports)));
@@ -5230,6 +5436,8 @@ ls_handle_lsp_changes(struct ovsdb_idl_txn *ovnsb_idl_txn,
     return true;
 
 fail:
+    hmapx_destroy(&changed_wires);
+    hmapx_destroy(&relinked_wires);
     destroy_tracked_ovn_ports(trk_lsps);
     return false;
 }
@@ -20507,6 +20715,39 @@ build_lswitch_and_lrouter_iterate_by_lr(struct ovn_datapath *od,
                                od->datapath_lflows);
 }
 
+/* Traffic on a wire bypasses the rest of the logical switch pipeline.  In the
+ * ingress pipeline, a frame entering through an enabled local wire goes
+ * straight to its peer, and anything else entering through a wire is dropped.
+ * In the egress pipeline, a frame for an enabled, usable wire is delivered at
+ * once, and otherwise dropped.  Both flows have a higher priority than any
+ * other flow in their stage. */
+static void
+build_wire_lflows(struct ovn_port *op, struct lflow_table *lflows,
+                  struct ds *match, struct ds *actions)
+{
+    bool enabled = lsp_is_enabled(op->nbsp);
+
+    ds_clear(match);
+    ds_put_format(match, "inport == %s", op->json_key);
+    ds_clear(actions);
+    if (enabled && op->peer) {
+        ds_put_format(actions, "outport = %s; output;", op->peer->json_key);
+    } else {
+        ds_put_cstr(actions, debug_drop_action());
+    }
+    ovn_lflow_add(lflows, op->od, S_SWITCH_IN_CHECK_PORT_SEC, 130,
+                  ds_cstr(match), ds_cstr(actions), op->lflow_ref,
+                  WITH_IO_PORT(op->key), WITH_HINT(&op->nbsp->header_));
+
+    bool deliver = enabled && (op->peer || wire_is_remote(op->nbsp));
+    ds_clear(match);
+    ds_put_format(match, "outport == %s", op->json_key);
+    ovn_lflow_add(lflows, op->od, S_SWITCH_OUT_LOOKUP_FDB, 130,
+                  ds_cstr(match), deliver ? "output;" : debug_drop_action(),
+                  op->lflow_ref, WITH_IO_PORT(op->key),
+                  WITH_HINT(&op->nbsp->header_));
+}
+
 /* Helper function to combine all lflow generation which is iterated by logical
  * switch port.
  */
@@ -20525,6 +20766,12 @@ build_lswitch_and_lrouter_iterate_by_lsp(struct ovn_port *op,
     if (is_mp_port(op)) {
         return;
     }
+
+    if (lsp_is_wire(op->nbsp)) {
+        build_wire_lflows(op, lflows, match, actions);
+        return;
+    }
+
     /* Build Logical Switch Flows. */
     build_mirror_lflows(op, ls_ports, lflows);
     build_lswitch_port_sec_op(op, lflows, actions, match);

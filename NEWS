@@ -29,6 +29,14 @@ Post v26.09.0
      only skipped if their action is "reroute". Router policies of type
      "allow", "drop", and "jump" will still be accepted, even if the
      "nexthop" column is set on those policies.
+   - Added a new logical switch port type "wire": a point-to-point link that
+     sends every frame to the peer port named in its "peer" column, outside
+     the logical switch's broadcast domain and the rest of its pipeline.  The
+     peer is a wire on the same logical switch or, with
+     "options:peer-chassis" and "options:peer-tunnel-key", a port in another
+     availability zone.  A wire can sit behind a parent port, with
+     "parent_name" and "tag_request" set, so that many wires share one
+     interface.
    - Learn ARP sender hardware address (arp.sha) and IPv6 Neighbor
      Discovery link-layer addresses (nd.tll, nd.sll) into the FDB
      table in addition to eth.src.  This allows VRRP virtual MACs to

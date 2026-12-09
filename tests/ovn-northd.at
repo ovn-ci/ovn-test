@@ -26523,3 +26523,346 @@ AT_CHECK([ovn-sbctl lflow-list lr | grep "lr_in_policy[[^_]]" | ovn_strip_lflows
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([wire -- logical flows])
+AT_KEYWORDS([wire])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 vif0 -- \
+    lsp-set-addresses vif0 "00:00:00:00:00:01 10.0.0.1"
+check ovn-nbctl lsp-add sw0 wa -- lsp-set-type wa wire peer=wb
+check ovn-nbctl --wait=sb lsp-add sw0 wb -- lsp-set-type wb wire peer=wa
+
+# ovn-controller binds a wire like a VIF.
+AT_CHECK([ovn-sbctl --bare --columns type find Port_Binding logical_port=wa],
+         [0], [
+])
+
+wire_flows() {
+    ovn-sbctl dump-flows sw0 | grep -E "port == \"($1)\"" | ovn_strip_lflows
+}
+
+# Each end has one ingress and one egress flow, and no other flow refers to
+# it.  Wires are in no multicast group.
+AT_CHECK([wire_flows 'wa|wb'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(outport = "wb"; output;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wb"), action=(outport = "wa"; output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wb"), action=(output;)
+])
+AT_CHECK([ovn-sbctl dump-flows sw0 | grep -cE '"w[[ab]]"'], [0], [4
+])
+vif0=$(fetch_column Port_Binding _uuid logical_port=vif0)
+check_column "$vif0" Multicast_Group ports name=_MC_flood
+
+# A disabled wire drops traffic in both directions.
+check ovn-nbctl --wait=sb set logical_switch_port wb enabled=false
+AT_CHECK([wire_flows 'wa|wb'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(outport = "wb"; output;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wb"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wb"), action=(drop;)
+])
+check ovn-nbctl --wait=sb set logical_switch_port wb enabled=true
+
+# A wire without a usable peer drops all its traffic.
+check_unusable() {
+    AT_CHECK([wire_flows 'wa|wb'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(drop;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wb"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wb"), action=(drop;)
+])
+}
+
+# The peer does not name this port back.
+check ovn-nbctl --wait=sb set logical_switch_port wb peer=wc
+check_unusable
+check ovn-nbctl --wait=sb set logical_switch_port wb peer=wa
+
+# The peer is not a wire.
+check ovn-nbctl --wait=sb lsp-set-type wb ""
+AT_CHECK([wire_flows wa], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(drop;)
+])
+check ovn-nbctl --wait=sb lsp-set-type wb wire peer=wa
+
+# A wire with addresses, port security, or only one of a parent and a tag.
+check ovn-nbctl --wait=sb lsp-set-addresses wb "00:00:00:00:00:02"
+check_unusable
+check ovn-nbctl --wait=sb clear logical_switch_port wb addresses
+check ovn-nbctl --wait=sb lsp-set-port-security wb "00:00:00:00:00:02"
+check_unusable
+check ovn-nbctl --wait=sb clear logical_switch_port wb port_security
+check ovn-nbctl --wait=sb set logical_switch_port wb parent_name=vif0
+check_unusable
+check ovn-nbctl --wait=sb clear logical_switch_port wb parent_name -- \
+    set logical_switch_port wb tag_request=10
+check_unusable
+
+# A wire behind a parent port has the flows of any wire, and its binding
+# names the parent and the tag.
+check ovn-nbctl --wait=sb set logical_switch_port wb parent_name=vif0
+AT_CHECK([wire_flows 'wa|wb' | grep -c 'output;'], [0], [4
+])
+check_column vif0 Port_Binding parent_port logical_port=wb
+check_column 10 Port_Binding tag logical_port=wb
+check_column 10 nb:Logical_Switch_Port tag name=wb
+check ovn-nbctl --wait=sb clear logical_switch_port wb parent_name tag_request
+AT_CHECK([wire_flows 'wa|wb' | grep -c 'output;'], [0], [4
+])
+
+# Wires behind a parent port that a recompute creates, here together with
+# their logical switch, get their tags in the same pass.
+check ovn-nbctl --wait=sb ls-add sw2 -- \
+    lsp-add sw2 wx vif0 5 -- lsp-set-type wx wire peer=wy -- \
+    lsp-add sw2 wy vif0 0 -- lsp-set-type wy wire peer=wx
+check_column 5 Port_Binding tag logical_port=wx
+check_column 1 Port_Binding tag logical_port=wy
+AT_CHECK([ovn-sbctl dump-flows sw2 | grep -E 'port == "w[[xy]]"' | \
+          grep -c 'output;'], [0], [4
+])
+check ovn-nbctl --wait=sb ls-del sw2
+
+# The peer is on another logical switch.
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lsp-del wb
+check ovn-nbctl --wait=sb lsp-add sw1 wb -- lsp-set-type wb wire peer=wa
+AT_CHECK([wire_flows wa], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(drop;)
+])
+check ovn-nbctl lsp-del wb
+check ovn-nbctl --wait=sb lsp-add sw0 wb -- lsp-set-type wb wire peer=wa
+AT_CHECK([wire_flows 'wa|wb' | grep -c 'output;'], [0], [4
+])
+
+# The logical switch has a localnet port.
+check ovn-nbctl --wait=sb lsp-add-localnet-port sw0 ln0 phys
+check_unusable
+check ovn-nbctl --wait=sb lsp-del ln0
+AT_CHECK([wire_flows 'wa|wb' | grep -c 'output;'], [0], [4
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([wire -- peer in another availability zone])
+AT_KEYWORDS([wire])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 wr -- lsp-set-type wr wire peer=wremote
+check ovn-nbctl --wait=sb set logical_switch_port wr \
+    options:peer-chassis=hv2 options:peer-tunnel-key=42
+
+peer_options() {
+    ovn-sbctl --bare --columns options find Port_Binding logical_port=$1 | \
+        tr ' ' '\n' | grep -E '^peer-(chassis|tunnel-key)=' | sort | xargs
+}
+wire_flows() {
+    ovn-sbctl dump-flows sw0 | grep -E "port == \"$1\"" | ovn_strip_lflows
+}
+
+# ovn-controller tunnels the wire's traffic, so the local pipeline drops it,
+# and delivers what the peer sends.
+AT_CHECK([peer_options wr], [0], [peer-chassis=hv2 peer-tunnel-key=42
+])
+AT_CHECK([wire_flows wr], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wr"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wr"), action=(output;)
+])
+
+check_disconnected() {
+    AT_CHECK([peer_options wr], [0], [
+])
+    AT_CHECK([wire_flows wr], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wr"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wr"), action=(drop;)
+])
+}
+
+# Disabling the wire withholds the options and drops what the peer sends.
+check ovn-nbctl --wait=sb set logical_switch_port wr enabled=false
+check_disconnected
+check ovn-nbctl --wait=sb set logical_switch_port wr enabled=true
+AT_CHECK([peer_options wr], [0], [peer-chassis=hv2 peer-tunnel-key=42
+])
+
+# So do a missing or invalid peer-tunnel-key and addresses.
+for key in 0 32768 abc; do
+    check ovn-nbctl --wait=sb set logical_switch_port wr \
+        options:peer-tunnel-key=$key
+    check_disconnected
+done
+check ovn-nbctl --wait=sb remove logical_switch_port wr options peer-tunnel-key
+check_disconnected
+check ovn-nbctl --wait=sb set logical_switch_port wr options:peer-tunnel-key=42
+check ovn-nbctl --wait=sb lsp-set-addresses wr "00:00:00:00:00:02"
+check_disconnected
+check ovn-nbctl --wait=sb clear logical_switch_port wr addresses
+
+# A remote wire needs no peer name.
+check ovn-nbctl --wait=sb clear logical_switch_port wr peer
+AT_CHECK([peer_options wr], [0], [peer-chassis=hv2 peer-tunnel-key=42
+])
+check ovn-nbctl --wait=sb set logical_switch_port wr peer=wremote
+
+# A remote wire may have the same name as its peer, and works on a logical
+# switch with a localnet port.
+check ovn-nbctl --wait=sb set logical_switch_port wr peer=wr
+AT_CHECK([peer_options wr], [0], [peer-chassis=hv2 peer-tunnel-key=42
+])
+check ovn-nbctl --wait=sb lsp-add-localnet-port sw0 ln0 phys
+AT_CHECK([peer_options wr], [0], [peer-chassis=hv2 peer-tunnel-key=42
+])
+AT_CHECK([wire_flows wr | grep -c 'action=(output;)'], [0], [1
+])
+
+# Other ports never publish these options.
+check ovn-nbctl --wait=sb lsp-add sw0 vif1 -- set logical_switch_port vif1 \
+    options:peer-chassis=hv2 options:peer-tunnel-key=42
+AT_CHECK([peer_options vif1], [0], [
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([wire -- incremental processing])
+AT_KEYWORDS([wire incremental])
+ovn_start
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 vif0
+check ovn-nbctl --wait=sb sync
+
+wire_flows() {
+    ovn-sbctl dump-flows sw0 | grep -E 'port == "w' | ovn_strip_lflows
+}
+check_no_recompute() {
+    check_engine_stats northd norecompute compute
+    check_engine_stats lflow norecompute compute
+    CHECK_NO_CHANGE_AFTER_RECOMPUTE
+    check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+}
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+
+# Create a pair, one end at a time.
+check ovn-nbctl --wait=sb lsp-add sw0 wa -- lsp-set-type wa wire peer=wb
+check_no_recompute
+check ovn-nbctl --wait=sb lsp-add sw0 wb -- lsp-set-type wb wire peer=wa
+check_no_recompute
+AT_CHECK([wire_flows], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(outport = "wb"; output;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wb"), action=(outport = "wa"; output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wb"), action=(output;)
+])
+
+# Disable and enable one end.
+check ovn-nbctl --wait=sb set logical_switch_port wa enabled=false
+check_no_recompute
+AT_CHECK([wire_flows | grep -c 'drop;'], [0], [2
+])
+check ovn-nbctl --wait=sb set logical_switch_port wa enabled=true
+check_no_recompute
+
+# Move wa from wb to a new wire wc in one transaction.
+check ovn-nbctl --wait=sb lsp-add sw0 wc -- lsp-set-type wc wire peer=wa -- \
+    set logical_switch_port wa peer=wc
+check_no_recompute
+AT_CHECK([wire_flows], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(outport = "wc"; output;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wb"), action=(drop;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wc"), action=(outport = "wa"; output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wb"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wc"), action=(output;)
+])
+
+# Make wa a remote wire, then a local one again.
+check ovn-nbctl --wait=sb set logical_switch_port wa peer=wremote \
+    options:peer-chassis=hv2 options:peer-tunnel-key=42
+check_no_recompute
+AT_CHECK([ovn-sbctl --bare --columns options find Port_Binding \
+              logical_port=wa | grep -c peer-chassis=hv2], [0], [1
+])
+AT_CHECK([wire_flows | grep -E '"w[[ac]]"'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(drop;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wc"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wc"), action=(drop;)
+])
+
+# Retarget it at another chassis and port key.
+check ovn-nbctl --wait=sb set logical_switch_port wa \
+    options:peer-chassis=hv3 options:peer-tunnel-key=43
+check_no_recompute
+AT_CHECK([ovn-sbctl --bare --columns options find Port_Binding \
+              logical_port=wa | tr ' ' '\n' | grep peer- | sort], [0], [dnl
+peer-chassis=hv3
+peer-tunnel-key=43
+])
+
+check ovn-nbctl --wait=sb set logical_switch_port wa peer=wc -- \
+    remove logical_switch_port wa options peer-chassis peer-tunnel-key
+check_no_recompute
+AT_CHECK([wire_flows | grep -c 'output;'], [0], [4
+])
+
+# Delete one end.
+check ovn-nbctl --wait=sb lsp-del wc
+check_no_recompute
+AT_CHECK([wire_flows | grep -E '"w[[ac]]"'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wa"), action=(drop;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wa"), action=(drop;)
+])
+
+# Wires behind a parent port with requested tags: northd copies tag_request
+# to tag without a recompute, also when the tag changes.
+check ovn-nbctl lsp-add sw0 wx vif0 1 -- lsp-set-type wx wire peer=wy -- \
+    lsp-add sw0 wy vif0 2 -- lsp-set-type wy wire peer=wx
+check ovn-nbctl --wait=sb sync
+check_no_recompute
+AT_CHECK([wire_flows | grep -E '"w[[xy]]"'], [0], [dnl
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wx"), action=(outport = "wy"; output;)
+  table=??(ls_in_check_port_sec), priority=130  , match=(inport == "wy"), action=(outport = "wx"; output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wx"), action=(output;)
+  table=??(ls_out_lookup_fdb  ), priority=130  , match=(outport == "wy"), action=(output;)
+])
+check_column vif0 Port_Binding parent_port logical_port=wy
+check_column 2 Port_Binding tag logical_port=wy
+check_column 2 nb:Logical_Switch_Port tag name=wy
+check ovn-nbctl --wait=sb set logical_switch_port wy tag_request=3
+check ovn-nbctl --wait=sb sync
+check_no_recompute
+check_column 3 Port_Binding tag logical_port=wy
+check_column 3 nb:Logical_Switch_Port tag name=wy
+check ovn-nbctl --wait=sb lsp-del wy
+check_no_recompute
+AT_CHECK([wire_flows | grep -c '"wx".*drop;'], [0], [2
+])
+
+# A tag that northd allocates falls back to a recompute.
+check ovn-nbctl --wait=sb lsp-add sw0 wy vif0 0 -- \
+    lsp-set-type wy wire peer=wx
+AT_CHECK([test $(as northd ovn-appctl -t ovn-northd \
+                 inc-engine/show-stats northd recompute) -gt 0])
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+check_column 2 nb:Logical_Switch_Port tag name=wy
+check as northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+
+# A change between a wire and a VIF falls back to a recompute.
+check ovn-nbctl --wait=sb lsp-set-type wb ""
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])

@@ -704,6 +704,7 @@ static const char *OVN_NB_LSP_TYPES[] = {
     "external",
     "virtual",
     "remote",
+    "wire",
 };
 
 bool

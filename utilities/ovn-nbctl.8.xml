@@ -932,6 +932,13 @@
             </p>
           </dd>
 
+          <dt><code>wire</code></dt>
+          <dd>
+            One end of a point-to-point link.  The optional argument
+            <code>peer</code> identifies the logical switch port at the other
+            end.
+          </dd>
+
           <dt><code>localnet</code></dt>
           <dd>
             A connection to a locally accessible network from each ovn-controller

@@ -930,6 +930,59 @@ put_redirect_overlay_to_source_from_nf_port(
                                    flow_table);
 }
 
+/* A remote "wire" port is a VIF whose peer is a port in another availability
+ * zone.  Tunnel every frame received on it to options:peer-chassis, with the
+ * datapath tunnel key as the VNI and options:peer-tunnel-key as the logical
+ * output port.  ovn-northd sets these options only for such ports.  The
+ * logical input port must reach the peer, so this needs a Geneve tunnel.  A
+ * wire behind a parent port receives the frames on 'ofport', the parent's,
+ * that carry its 'tag', and the tag does not cross the tunnel. */
+static void
+put_remote_wire_encap(const struct sbrec_port_binding *binding,
+                      const struct physical_ctx *ctx, ofp_port_t ofport,
+                      int tag, struct ovn_desired_flow_table *flow_table)
+{
+    const char *peer_chassis = smap_get(&binding->options, "peer-chassis");
+    uint32_t peer_key = smap_get_uint(&binding->options, "peer-tunnel-key", 0);
+    static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 1);
+
+    if (!peer_chassis || !peer_key || peer_key >= OVN_MIN_MULTICAST) {
+        VLOG_WARN_RL(&rl, "Wire port %s: invalid options:peer-chassis or "
+                     "options:peer-tunnel-key", binding->logical_port);
+        return;
+    }
+
+    const struct chassis_tunnel *tun =
+        chassis_tunnel_find(ctx->chassis_tunnels, peer_chassis, NULL, NULL);
+    if (!tun || tun->type != GENEVE) {
+        VLOG_WARN_RL(&rl, "Wire port %s: no Geneve tunnel to peer chassis %s",
+                     binding->logical_port, peer_chassis);
+        return;
+    }
+
+    /* Priority 151 is above the port's regular ingress flow, so the frame
+     * never enters the local pipeline.  The logical input port goes into the
+     * tunnel metadata, as for any frame sent to another chassis. */
+    struct match match = MATCH_CATCHALL_INITIALIZER;
+    match_set_in_port(&match, ofport);
+
+    uint64_t stub[1024 / 8];
+    struct ofpbuf ofpacts = OFPBUF_STUB_INITIALIZER(stub);
+    if (tag) {
+        match_set_dl_vlan(&match, htons(tag), 0);
+        ofpact_put_STRIP_VLAN(&ofpacts);
+    }
+    put_load(binding->tunnel_key, MFF_LOG_INPORT, 0, 32, &ofpacts);
+    put_encapsulation(ctx->mff_ovn_geneve, tun, binding->datapath,
+                      peer_key, false, &ofpacts);
+    ofpact_put_OUTPUT(&ofpacts)->port = tun->ofport;
+
+    ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG, 151,
+                    binding->header_.uuid.parts[0],
+                    &match, &ofpacts, &binding->header_.uuid);
+    ofpbuf_uninit(&ofpacts);
+}
+
 static void
 put_remote_port_redirect_overlay_ha_remote(
     const struct sbrec_port_binding *binding,
@@ -1466,18 +1519,24 @@ put_local_common_flows(uint32_t dp_key,
      * =======================
      *
      * Drop packets whose logical inport and outport are the same
-     * and the MLF_ALLOW_LOOPBACK flag is not set. */
-    match_init_catchall(&match);
-    ofpbuf_clear(ofpacts_p);
-    put_drop(debug, OFTABLE_CHECK_LOOPBACK, ofpacts_p);
-    match_set_metadata(&match, htonll(dp_key));
-    match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
-                         0, MLF_ALLOW_LOOPBACK);
-    match_set_reg(&match, MFF_LOG_INPORT - MFF_REG0, port_key);
-    match_set_reg(&match, MFF_LOG_OUTPORT - MFF_REG0, port_key);
-    ofctrl_add_flow(flow_table, OFTABLE_CHECK_LOOPBACK, 100,
-                    pb->header_.uuid.parts[0], &match, ofpacts_p,
-                    &pb->header_.uuid);
+     * and the MLF_ALLOW_LOOPBACK flag is not set.
+     *
+     * A remote "wire" port receives only frames from its peer, a port in
+     * another availability zone whose tunnel key may equal this port's, so it
+     * has no such flow. */
+    if (pb->type[0] || !smap_get(&pb->options, "peer-chassis")) {
+        match_init_catchall(&match);
+        ofpbuf_clear(ofpacts_p);
+        put_drop(debug, OFTABLE_CHECK_LOOPBACK, ofpacts_p);
+        match_set_metadata(&match, htonll(dp_key));
+        match_set_reg_masked(&match, MFF_LOG_FLAGS - MFF_REG0,
+                             0, MLF_ALLOW_LOOPBACK);
+        match_set_reg(&match, MFF_LOG_INPORT - MFF_REG0, port_key);
+        match_set_reg(&match, MFF_LOG_OUTPORT - MFF_REG0, port_key);
+        ofctrl_add_flow(flow_table, OFTABLE_CHECK_LOOPBACK, 100,
+                        pb->header_.uuid.parts[0], &match, ofpacts_p,
+                        &pb->header_.uuid);
+    }
 
     /* Table 57, Priority 1.
      * =======================
@@ -2506,6 +2565,11 @@ consider_port_binding(const struct physical_ctx *ctx,
         ofctrl_add_flow(flow_table, OFTABLE_PHY_TO_LOG,
                         tag ? 150 : 100, binding->header_.uuid.parts[0],
                         &match, ofpacts_p, &binding->header_.uuid);
+
+        if ((type == LP_VIF || type == LP_CONTAINER)
+            && smap_get(&binding->options, "peer-chassis")) {
+            put_remote_wire_encap(binding, ctx, ofport, tag, flow_table);
+        }
 
         if (!tag && (type == LP_LOCALNET || type == LP_L2GATEWAY)) {
 
