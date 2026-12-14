@@ -21,6 +21,7 @@
 
 #include "hash.h"
 #include "lflow.h"
+#include "lib/ovn-util.h"
 #include "lib/vswitch-idl.h"
 #include "local_data.h"
 #include "lport.h"
@@ -102,9 +103,54 @@ destroy_patch_peers(struct shash *peers_by_bridge)
     shash_destroy(peers_by_bridge);
 }
 
+/* Port external-ids key that records the VLAN that ovn-controller set as
+ * the trunks of a patch port, so that it can undo it. */
+#define PATCH_TRUNKS_KEY "ovn-localnet-patch-trunks"
+
+/* If 'enabled' and 'tag', sets VLAN trunks of 'port' to 'tag' and records it.
+ * Otherwise clears the trunks that were recorded, if they are unchanged.
+ * Returns true if it changed the trunks. */
+static bool
+sync_patch_port_trunks(struct ovsdb_idl_txn *ovs_idl_txn,
+                       const struct ovsrec_port *port, bool enabled,
+                       const int64_t *tag)
+{
+    const char *owned = smap_get(&port->external_ids, PATCH_TRUNKS_KEY);
+    if (!ovs_idl_txn || (!owned && !(enabled && tag))) {
+        return false;
+    }
+
+    bool changed = false;
+    if (enabled && tag) {
+        if (port->n_trunks != 1 || port->trunks[0] != *tag) {
+            ovsrec_port_set_trunks(port, tag, 1);
+            changed = true;
+        }
+        char *value = xasprintf("%"PRId64, *tag);
+        if (!owned || strcmp(owned, value)) {
+            ovsrec_port_update_external_ids_setkey(port, PATCH_TRUNKS_KEY,
+                                                   value);
+        }
+        free(value);
+        return changed;
+    }
+
+    long long int owned_tag;
+    if (str_to_llong(owned, 10, &owned_tag) && port->n_trunks == 1
+        && port->trunks[0] == owned_tag) {
+        ovsrec_port_set_trunks(port, NULL, 0);
+        changed = true;
+    }
+    ovsrec_port_update_external_ids_delkey(port, PATCH_TRUNKS_KEY);
+    return changed;
+}
+
 /* Creates a patch port in bridge 'src' named 'src_name', whose peer is
  * 'dst_name' in bridge 'dst'.  Initializes the patch port's external-ids:'key'
  * to 'key'.
+ *
+ * If 'sync_trunks', sets VLAN trunks of the port to 'tag'.  Otherwise undoes
+ * trunks that were set that way.
  *
  * If such a patch port already exists in 'src', removes it from
  * 'existing_ports' and returns PATCH_PORT_EXISTS.
@@ -119,13 +165,17 @@ create_patch_port(struct ovsdb_idl_txn *ovs_idl_txn,
                   const struct ovsrec_bridge *src, const char *src_name,
                   const struct ovsrec_bridge *dst, const char *dst_name,
                   struct shash *existing_ports,
-                  struct shash *peers_by_bridge)
+                  struct shash *peers_by_bridge,
+                  bool sync_trunks, const int64_t *tag, bool *trunks_changed)
 {
     const struct ovsrec_port *port =
         shash_find_data(get_patch_peers(peers_by_bridge, src), dst_name);
     if (port) {
         /* Patch port already exists on 'src'. */
         shash_find_and_delete(existing_ports, port->name);
+        if (sync_patch_port_trunks(ovs_idl_txn, port, sync_trunks, tag)) {
+            *trunks_changed = true;
+        }
         return PATCH_PORT_EXISTS;
     }
 
@@ -138,9 +188,17 @@ create_patch_port(struct ovsdb_idl_txn *ovs_idl_txn,
             src_name, src->name, dst->name);
 
     const struct smap if_options = SMAP_CONST1(&if_options, "peer", dst_name);
-    const struct smap port_ids = SMAP_CONST1(&port_ids, key, value);
-    ovsport_create(ovs_idl_txn, src, src_name, "patch", &port_ids, NULL,
-                   &if_options, 0);
+    struct smap port_ids = SMAP_INITIALIZER(&port_ids);
+    smap_add(&port_ids, key, value);
+    if (sync_trunks && tag) {
+        smap_add_format(&port_ids, PATCH_TRUNKS_KEY, "%"PRId64, *tag);
+    }
+    port = ovsport_create(ovs_idl_txn, src, src_name, "patch", &port_ids,
+                          NULL, &if_options, 0);
+    smap_destroy(&port_ids);
+    if (sync_trunks && tag) {
+        ovsrec_port_set_trunks(port, tag, 1);
+    }
     return PATCH_PORT_INSERTED;
 }
 
@@ -225,7 +283,8 @@ add_bridge_mappings_by_type(struct ovsdb_idl_txn *ovs_idl_txn,
                             const char *pb_type, const char *patch_port_id,
                             const struct hmap *local_datapaths,
                             bool log_missing_bridge,
-                            struct shash *peers_by_bridge)
+                            struct shash *peers_by_bridge,
+                            bool sync_trunks, bool *trunks_changed)
 {
     struct sbrec_port_binding *target =
         sbrec_port_binding_index_init_row(sbrec_port_binding_by_type);
@@ -283,11 +342,17 @@ add_bridge_mappings_by_type(struct ovsdb_idl_txn *ovs_idl_txn,
         br_int_result = create_patch_port(ovs_idl_txn, patch_port_id,
                                           binding->logical_port,
                                           br_int, name1, br_ln, name2,
-                                          existing_ports, peers_by_bridge);
+                                          existing_ports, peers_by_bridge,
+                                          false, NULL, NULL);
+        /* Restrict the physical bridge side to the localnet VLAN, so that
+         * NORMAL floods a frame only to the patch port of its own VLAN. */
         br_ln_result = create_patch_port(ovs_idl_txn, patch_port_id,
                                          binding->logical_port,
                                          br_ln, name2, br_int, name1,
-                                         existing_ports, peers_by_bridge);
+                                         existing_ports, peers_by_bridge,
+                                         sync_trunks,
+                                         binding->n_tag ? binding->tag : NULL,
+                                         trunks_changed);
 
         synced = synced && (br_int_result == PATCH_PORT_EXISTS) &&
                  (br_ln_result == PATCH_PORT_EXISTS);
@@ -322,12 +387,19 @@ add_bridge_mappings(struct ovsdb_idl_txn *ovs_idl_txn,
     /* Patch ports of each bridge, indexed by peer name. */
     struct shash peers_by_bridge = SHASH_INITIALIZER(&peers_by_bridge);
 
+    const struct ovsrec_open_vswitch *cfg =
+        ovsrec_open_vswitch_table_first(ovs_table);
+    bool localnet_trunks = cfg && get_chassis_external_id_value_bool(
+        &cfg->external_ids, get_ovs_chassis_id(ovs_table),
+        "ovn-localnet-patch-trunks", false);
+    bool trunks_changed = false;
+
     bool l2gateway_synced =
         add_bridge_mappings_by_type(ovs_idl_txn, sbrec_port_binding_by_type,
                                     br_int, existing_ports, chassis,
                                     &bridge_mappings, "l2gateway",
                                     "ovn-l2gateway-port", local_datapaths,
-                                    true, &peers_by_bridge);
+                                    true, &peers_by_bridge, false, NULL);
 
     /* Since having localnet ports that are not mapped on some chassis is a
      * supported configuration used to implement multisegment switches with
@@ -340,7 +412,15 @@ add_bridge_mappings(struct ovsdb_idl_txn *ovs_idl_txn,
                                     br_int, existing_ports, NULL,
                                     &bridge_mappings, "localnet",
                                     "ovn-localnet-port", local_datapaths,
-                                    false, &peers_by_bridge);
+                                    false, &peers_by_bridge, localnet_trunks,
+                                    &trunks_changed);
+
+    if (trunks_changed) {
+        /* ovs-vswitchd does not get alerted on changes to Port trunks alone,
+         * so bump next_cfg, as ovs-vsctl does, to make it reconfigure. */
+        ovsdb_idl_txn_increment(ovs_idl_txn, &cfg->header_,
+                                &ovsrec_open_vswitch_col_next_cfg, false);
+    }
 
     destroy_patch_peers(&peers_by_bridge);
     shash_destroy(&bridge_mappings);

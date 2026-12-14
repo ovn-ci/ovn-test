@@ -44,8 +44,10 @@ VLOG_DEFINE_THIS_MODULE(ovsport);
  * column of the created interface record, otherwise set it to NULL.
  *
  * 'iface_mtu_request' - if a value > 0 is provided it will be filled into the
- * mtu_request column of the created interface record. */
-void
+ * mtu_request column of the created interface record.
+ *
+ * Returns the newly created port. */
+struct ovsrec_port *
 ovsport_create(struct ovsdb_idl_txn *ovs_idl_txn,
                const struct ovsrec_bridge *bridge,
                const char *name,
@@ -74,6 +76,7 @@ ovsport_create(struct ovsdb_idl_txn *ovs_idl_txn,
 
     ovsrec_bridge_verify_ports(bridge);
     ovsrec_bridge_update_ports_addvalue(bridge, port);
+    return port;
 }
 
 /* Remove 'port' from 'bridge' and delete the 'port' record and any records

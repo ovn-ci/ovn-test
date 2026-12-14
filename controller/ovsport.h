@@ -35,14 +35,14 @@ struct ovsrec_interface;
 struct ovsdb_idl_index;
 struct ovsrec_qos;
 
-void ovsport_create(struct ovsdb_idl_txn *ovs_idl_txn,
-                    const struct ovsrec_bridge *bridge,
-                    const char *name,
-                    const char *iface_type,
-                    const struct smap *port_external_ids,
-                    const struct smap *iface_external_ids,
-                    const struct smap *iface_options,
-                    const int64_t iface_mtu_request);
+struct ovsrec_port *ovsport_create(struct ovsdb_idl_txn *ovs_idl_txn,
+                                   const struct ovsrec_bridge *bridge,
+                                   const char *name,
+                                   const char *iface_type,
+                                   const struct smap *port_external_ids,
+                                   const struct smap *iface_external_ids,
+                                   const struct smap *iface_options,
+                                   const int64_t iface_mtu_request);
 void ovsport_remove(const struct ovsrec_bridge *bridge,
                     const struct ovsrec_port *port);
 void ovsport_update_iface(const struct ovsrec_interface *iface,
