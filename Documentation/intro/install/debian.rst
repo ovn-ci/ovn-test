@@ -118,6 +118,8 @@ This produces the following ``.deb`` packages:
   central node.
 - ``ovn-host``: ovn-controller for each host/hypervisor.
 - ``ovn-controller-vtep``: ovn-controller-vtep for VTEP gateways.
+- ``ovn-br-controller``: ovn-br-controller and ovn-brctl for hosts
+  that program a bridge from the OVN_Bridge_Controller database.
 
 Installing
 ~~~~~~~~~~

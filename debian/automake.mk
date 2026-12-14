@@ -4,6 +4,13 @@ EXTRA_DIST += \
 	debian/control \
 	debian/copyright.in \
 	debian/dirs \
+	debian/ovn-br-controller.dirs \
+	debian/ovn-br-controller.init \
+	debian/ovn-br-controller.install \
+	debian/ovn-br-controller.manpages \
+	debian/ovn-br-controller.postinst \
+	debian/ovn-br-controller.postrm \
+	debian/ovn-br-controller.template \
 	debian/ovn-central.dirs \
 	debian/ovn-central.init \
 	debian/ovn-central.install \

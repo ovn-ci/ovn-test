@@ -1,0 +1,61 @@
+#! /bin/sh
+#
+### BEGIN INIT INFO
+# Provides:          ovn-br-controller
+# Required-Start:    openvswitch-switch $remote_fs $syslog
+# Required-Stop:     $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: OVN bridge controller
+# Description:       ovn-br-controller provides the OVN bridge controller
+#                    and the local OVN_Bridge_Controller database that it
+#                    reads, which together translate logical flows into
+#                    OpenFlow flows on a bridge.
+### END INIT INFO
+
+test -x /usr/bin/ovn-br-controller || exit 0
+test -x /usr/share/ovn/scripts/ovn-ctl || exit 0
+
+_SYSTEMCTL_SKIP_REDIRECT=yes
+SYSTEMCTL_SKIP_REDIRECT=yes
+
+. /usr/share/ovn/scripts/ovn-lib
+if [ -e /etc/default/ovn-br-controller ]; then
+    . /etc/default/ovn-br-controller
+fi
+
+# The database and the controller are separate daemons and ovn-ctl does not
+# start one from the other, so this script drives both.
+ovn_ctl () {
+    set /usr/share/ovn/scripts/ovn-ctl "$1"
+    set "$@" $OVN_CTL_OPTS
+    "$@" || exit $?
+}
+
+case $1 in
+    start)
+        ovn_ctl start_ovnbr_ovsdb
+        ovn_ctl start_ovnbr_controller
+        ;;
+    stop | force-stop)
+        /usr/share/ovn/scripts/ovn-ctl stop_ovnbr_controller
+        /usr/share/ovn/scripts/ovn-ctl stop_ovnbr_ovsdb
+        ;;
+    restart)
+        ovn_ctl restart_ovnbr_ovsdb
+        ovn_ctl restart_ovnbr_controller
+        ;;
+    status)
+        /usr/share/ovn/scripts/ovn-ctl status_ovnbr_ovsdb || exit $?
+        /usr/share/ovn/scripts/ovn-ctl status_ovnbr_controller
+        exit $?
+        ;;
+    reload | force-reload)
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|reload|force-reload|restart|status}" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

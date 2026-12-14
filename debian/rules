@@ -56,6 +56,9 @@ override_dh_install-arch:
 	# ovn-central
 	cp debian/ovn-central.template debian/ovn-central/usr/share/ovn/central/default.template
 
+	# ovn-br-controller
+	cp debian/ovn-br-controller.template debian/ovn-br-controller/usr/share/ovn/br-controller/default.template
+
 override_dh_install-indep:
 	dh_install
 

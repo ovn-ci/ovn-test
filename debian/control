@@ -77,3 +77,18 @@ Description: OVN central components
  .
  ovn-central provides the userspace daemons, utilities and
  databases for OVN that is run at a central location.
+
+Package: ovn-br-controller
+Architecture: linux-any
+Depends: ovn-common (= ${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends}
+Description: OVN bridge controller
+ OVN, the Open Virtual Network, is a system to support virtual network
+ abstraction.  OVN complements the existing capabilities of OVS to add
+ native support for virtual network abstractions, such as virtual L2 and L3
+ overlays and security groups.
+ .
+ ovn-br-controller provides the daemon that translates the logical flows in
+ the OVN_Bridge_Controller database into OpenFlow flows on a bridge, along
+ with the ovn-brctl utility and the database schema.

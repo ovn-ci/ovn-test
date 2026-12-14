@@ -10,4 +10,5 @@
 /ovn-controller-vtep
 /ovn-host
 /ovn-central
+/ovn-br-controller
 /tmp
