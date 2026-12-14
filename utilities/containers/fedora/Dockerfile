@@ -52,6 +52,9 @@ RUN dnf -y update \
     && \
     dnf clean all
 
+# Conditionally install glibc-devel.i686 and libatomic.i686 on x86_64.
+RUN dnf -y install --skip-unavailable glibc-devel.i686 libatomic.i686
+
 WORKDIR /workspace
 
 COPY $CONTAINERS_PATH/openbfdd.patch /tmp/openbfdd.patch

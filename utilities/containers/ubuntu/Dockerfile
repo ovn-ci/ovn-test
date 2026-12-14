@@ -55,6 +55,9 @@ RUN apt update -y \
 RUN update-alternatives --install /usr/local/bin/tee \
     tee "$(command -v gnutee)" 100
 
+# Conditionally install gcc-multilib on amd64.
+RUN apt satisfy -y 'gcc-multilib [amd64]'
+
 WORKDIR /workspace
 
 COPY $CONTAINERS_PATH/openbfdd.patch /tmp/openbfdd.patch
