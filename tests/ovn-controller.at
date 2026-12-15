@@ -4454,21 +4454,210 @@ CHECK_AFTER_RECOMPUTE([gw2], [gw2])
 
 # Remove the last VM from hv1.  Both gateways disable BFD towards it,
 # again without recomputing runtime data.
-for gw in gw1 gw2; do
-    check as $gw ovn-appctl -t ovn-controller inc-engine/clear-stats
+for ch in gw1 gw2 hv1; do
+    check as $ch ovn-appctl -t ovn-controller inc-engine/clear-stats
 done
 as hv1 check ovs-vsctl del-port br-int vif1
 wait_row_count Port_Binding 1 logical_port=vm1 chassis=[[]]
 OVS_WAIT_UNTIL([test "$(bfd_state gw1 hv1)" = disabled])
 OVS_WAIT_UNTIL([test "$(bfd_state gw2 hv1)" = disabled])
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw1)" = disabled])
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw2)" = disabled])
 check ovn-nbctl --wait=hv sync
 
+# Only the local binding removal requires a rebuild on hv1. The subsequent
+# Southbound reference removal and BFD updates are incremental.
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute], [0], [1
+])
 check_row_count Port_Binding 1 logical_port=cr-lr0-pub chassis=$gw1
 for gw in gw1 gw2; do
     check_controller_engine_stats $gw runtime_data norecompute compute
 done
 CHECK_AFTER_RECOMPUTE([gw1], [gw1])
 CHECK_AFTER_RECOMPUTE([gw2], [gw2])
+
+OVN_CLEANUP([gw1],[gw2],[hv1],[hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - Reference chassis I-P for BFD changes])
+AT_KEYWORDS([ovn ha-ref-chassis])
+
+HA_GW_REF_CHASSIS_SETUP([20], [10])
+
+# A separate router using the same gateways keeps both BFD sessions
+# enabled after hv1 loses its last VIF connected to lr0.
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lsp-add sw1 vm3 -- lsp-set-addresses vm3 "50:54:00:00:00:03 10.0.1.11"
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-sw1 00:00:00:00:ff:11 10.0.1.1/24
+check ovn-nbctl lsp-add-router-port sw1 sw1-lr1 lr1-sw1
+check ovn-nbctl lrp-add lr1 lr1-pub1 00:00:00:00:ff:12 172.168.1.1/24
+check ovn-nbctl lrp-set-gateway-chassis lr1-pub1 gw1 20
+check ovn-nbctl lrp-set-gateway-chassis lr1-pub1 gw2 10
+check ovn-nbctl ls-add pub1
+check ovn-nbctl lsp-add-router-port pub1 pub1-lr1 lr1-pub1
+check ovn-nbctl lsp-add-localnet-port pub1 ln-pub1 public
+check ovn-nbctl lr-nat-add lr1 snat 172.168.1.10 10.0.1.0/24
+
+as hv1 check ovs-vsctl \
+    -- add-port br-int vif1 -- set interface vif1 external_ids:iface-id=vm1 \
+    -- add-port br-int vif3 -- set interface vif3 external_ids:iface-id=vm3
+wait_for_ports_up vm1 vm3
+gw1=$(fetch_column Chassis _uuid name=gw1)
+hv1_chassis=$(fetch_column Chassis _uuid name=hv1)
+wait_row_count Port_Binding 1 logical_port=cr-lr0-pub chassis=$gw1
+wait_row_count Port_Binding 1 logical_port=cr-lr1-pub1 chassis=$gw1
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=lr0-pub
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=lr1-pub1
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw1)" = up])
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw2)" = up])
+check ovn-nbctl --wait=hv sync
+
+# Drop traffic from the backup gateway to hv1 on the simulated underlay.
+# This changes only the BFD status of the tunnel on hv1.
+gw2_ofport=$(as main ovs-vsctl get Interface gw2_br-phys ofport)
+drop_match="priority=100,in_port=$gw2_ofport,ip,nw_dst=192.168.0.11"
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check as main ovs-ofctl add-flow n1 "$drop_match,actions=drop"
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw2)" = down])
+check ovn-nbctl --wait=hv sync
+check_controller_engine_stats hv1 runtime_data norecompute compute
+check_controller_engine_stats hv1 lflow_output norecompute nocompute
+check_row_count Port_Binding 1 logical_port=cr-lr0-pub chassis=$gw1
+check_row_count Port_Binding 1 logical_port=cr-lr1-pub1 chassis=$gw1
+CHECK_AFTER_RECOMPUTE([hv1], [hv1])
+
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+check as main ovs-ofctl --strict del-flows n1 "$drop_match"
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw2)" = up])
+check ovn-nbctl --wait=hv sync
+check_controller_engine_stats hv1 runtime_data norecompute compute
+check_controller_engine_stats hv1 lflow_output norecompute nocompute
+
+# Losing the reference to lr0-pub must still prune its local datapaths
+# even though lr1-pub1 keeps the same sessions up.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+as hv1 check ovs-vsctl del-port br-int vif1
+wait_row_count Port_Binding 1 logical_port=vm1 chassis=[[]]
+wait_column "" HA_Chassis_Group ref_chassis name=lr0-pub
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=lr1-pub1
+check ovn-nbctl --wait=hv sync
+check test "$(bfd_state hv1 gw1)" = up
+check test "$(bfd_state hv1 gw2)" = up
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute], [0], [1
+])
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-datapaths > local-datapaths])
+AT_CHECK([sed -n '/^Datapath:/p' local-datapaths | sort], [0], [dnl
+Datapath: lr1, type: router
+Datapath: sw1, type: switch
+])
+CHECK_AFTER_RECOMPUTE([hv1], [hv1])
+
+OVN_CLEANUP([gw1],[gw2],[hv1],[hv2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - Local datapath cleanup with a shared HA group])
+AT_KEYWORDS([ovn ha-ref-chassis])
+
+HA_GW_REF_CHASSIS_SETUP([20], [10])
+
+# Two independent router topologies use the same HA group.
+check ovn-nbctl ha-chassis-group-add shared
+check ovn-nbctl ha-chassis-group-add-chassis shared gw1 20
+check ovn-nbctl ha-chassis-group-add-chassis shared gw2 10
+group=$(fetch_column nb:HA_Chassis_Group _uuid name=shared)
+check ovn-nbctl lrp-del-gateway-chassis lr0-pub gw1 -- \
+    lrp-del-gateway-chassis lr0-pub gw2 -- \
+    set Logical_Router_Port lr0-pub ha_chassis_group=$group
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lsp-add sw1 vm3 -- lsp-set-addresses vm3 "50:54:00:00:00:03 10.0.1.11"
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-sw1 00:00:00:00:ff:11 10.0.1.1/24
+check ovn-nbctl lsp-add-router-port sw1 sw1-lr1 lr1-sw1
+check ovn-nbctl lrp-add lr1 lr1-pub1 00:00:00:00:ff:12 172.168.1.1/24
+check ovn-nbctl set Logical_Router_Port lr1-pub1 ha_chassis_group=$group
+check ovn-nbctl ls-add pub1
+check ovn-nbctl lsp-add-router-port pub1 pub1-lr1 lr1-pub1
+check ovn-nbctl lsp-add-localnet-port pub1 ln-pub1 public
+check ovn-nbctl lr-nat-add lr1 snat 172.168.1.10 10.0.1.0/24
+
+as hv1 check ovs-vsctl \
+    -- add-port br-int vif1 -- set interface vif1 external_ids:iface-id=vm1 \
+    -- add-port br-int vif2 -- set interface vif2 external_ids:iface-id=vm2 \
+    -- add-port br-int vif3 -- set interface vif3 external_ids:iface-id=vm3
+wait_for_ports_up vm1 vm2 vm3
+gw1=$(fetch_column Chassis _uuid name=gw1)
+hv1_chassis=$(fetch_column Chassis _uuid name=hv1)
+wait_row_count Port_Binding 1 logical_port=cr-lr0-pub chassis=$gw1
+wait_row_count Port_Binding 1 logical_port=cr-lr1-pub1 chassis=$gw1
+wait_row_count HA_Chassis_Group 1
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=shared
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw1)" = up])
+OVS_WAIT_UNTIL([test "$(bfd_state hv1 gw2)" = up])
+check ovn-nbctl --wait=hv sync
+
+# vm2 still keeps sw0 local after the first VIF is detached.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+as hv1 check ovs-vsctl del-port br-int vif1
+wait_row_count Port_Binding 1 logical_port=vm1 chassis=[[]]
+check ovn-nbctl --wait=hv sync
+check_controller_engine_stats hv1 runtime_data norecompute compute
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-datapaths |
+    sed -n '/^Datapath:/p' | sort], [0], [dnl
+Datapath: lr0, type: router
+Datapath: lr1, type: router
+Datapath: sw0, type: switch
+Datapath: sw1, type: switch
+])
+
+# vm3 keeps hv1 in the same HA group. There is no ref_chassis transition
+# to drive cleanup after the final sw0 VIF is detached.
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+as hv1 check ovs-vsctl del-port br-int vif2
+wait_row_count Port_Binding 1 logical_port=vm2 chassis=[[]]
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=shared
+check ovn-nbctl --wait=hv sync
+check test "$(bfd_state hv1 gw1)" = up
+check test "$(bfd_state hv1 gw2)" = up
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller inc-engine/show-stats runtime_data recompute], [0], [1
+])
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-datapaths |
+    sed -n '/^Datapath:/p' | sort], [0], [dnl
+Datapath: lr1, type: router
+Datapath: sw1, type: switch
+])
+CHECK_AFTER_RECOMPUTE([hv1], [hv1])
+
+# Rebind vm1, then exercise removal via Southbound Port_Binding as well.
+as hv1 check ovs-vsctl add-port br-int vif1 -- \
+    set interface vif1 external_ids:iface-id=vm1
+wait_for_ports_up vm1
+check ovn-nbctl --wait=hv sync
+
+# A localport retains its OVS interface but no longer makes sw0 local.
+check ovn-nbctl --wait=hv lsp-set-type vm1 localport
+wait_row_count Port_Binding 1 logical_port=vm1 type=localport chassis=[[]]
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=shared
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-datapaths |
+    sed -n '/^Datapath:/p' | sort], [0], [dnl
+Datapath: lr1, type: router
+Datapath: sw1, type: switch
+])
+
+check ovn-nbctl --wait=hv lsp-set-type vm1 ''
+wait_for_ports_up vm1
+check ovn-nbctl --wait=hv lsp-del vm1
+wait_row_count Port_Binding 0 logical_port=vm1
+wait_column "$hv1_chassis" HA_Chassis_Group ref_chassis name=shared
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-datapaths |
+    sed -n '/^Datapath:/p' | sort], [0], [dnl
+Datapath: lr1, type: router
+Datapath: sw1, type: switch
+])
 
 OVN_CLEANUP([gw1],[gw2],[hv1],[hv2])
 AT_CLEANUP

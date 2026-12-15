@@ -121,6 +121,8 @@ struct binding_ctx_out {
     /* Track if any tunnel OVS interface has been added, deleted or
      * updated. */
     bool tunnel_ifaces_changed;
+    /* Track whether any tunnel change includes more than BFD updates. */
+    bool tunnel_ifaces_non_bfd_changed;
 };
 
 /* Local bindings. binding.c module binds the logical port (represented by
@@ -209,6 +211,8 @@ bool binding_handle_ovs_interface_changes(struct binding_ctx_in *,
                                           struct binding_ctx_out *);
 bool binding_handle_port_binding_changes(struct binding_ctx_in *,
                                          struct binding_ctx_out *);
+bool binding_local_datapaths_need_recompute(const struct binding_ctx_in *,
+                                             const struct binding_ctx_out *);
 void binding_tracked_dp_destroy(struct hmap *tracked_datapaths);
 
 void binding_dump_local_bindings(struct local_binding_data *, struct ds *);

@@ -387,7 +387,7 @@ tracked_datapath_find(struct hmap *tracked_datapaths,
     return NULL;
 }
 
-void
+struct tracked_datapath *
 tracked_datapath_lport_add(const struct sbrec_port_binding *pb,
                            enum en_tracked_resource_type tracked_type,
                            struct hmap *tracked_datapaths)
@@ -434,6 +434,7 @@ tracked_datapath_lport_add(const struct sbrec_port_binding *pb,
     }
     lport->pb = pb;
     lport->tracked_type = tracked_type;
+    return tracked_dp;
 }
 
 void

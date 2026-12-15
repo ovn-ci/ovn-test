@@ -1389,6 +1389,8 @@ struct ed_type_runtime_data {
      * them for which the local chassis is the active one. */
     struct uuidset local_ha_groups;
     struct uuidset active_ha_groups;
+    /* HA chassis groups that list the local chassis in 'ref_chassis'. */
+    struct uuidset ref_ha_groups;
 
     /* runtime data engine private data. */
     struct hmap qos_map;
@@ -1397,6 +1399,7 @@ struct ed_type_runtime_data {
     /* Tracked data. See below for more details and comments. */
     bool tracked;
     bool local_lports_changed;
+    bool local_ha_ref_removed;
     bool localnet_learn_fdb;
     bool localnet_learn_fdb_changed;
     struct hmap tracked_dp_bindings;
@@ -1459,26 +1462,27 @@ struct ed_type_runtime_data {
  * |                  | bfd_calculate_active_tunnels() for the tunnel    |
  * |                  | OVS interfaces.  Its consumers only use it to    |
  * |                  | find out whether the local chassis is the active |
- * |                  | chassis of an HA chassis group.  If the local    |
- * |                  | chassis belongs to an HA chassis group, changes  |
- * |                  | to the tunnel OVS interfaces that don't change   |
- * |                  | active_ha_groups are handled without changing    |
- * |                  | any other runtime data.  Any other change to non |
- * |                  | VIF OVS interfaces triggers the full recompute   |
- * |                  | of runtime data engine and hence the tracked     |
- * |                  | data doesn't track it.                           |
+ * |                  | chassis of an HA chassis group. BFD updates to  |
+ * |                  | tunnel interfaces are handled incrementally     |
+ * |                  | when active_ha_groups stays the same. On HA      |
+ * |                  | chassis this also applies to other tunnel OVS   |
+ * |                  | interface changes.                              |
  *  ---------------------------------------------------------------------
  * | local_ha_groups  | HA chassis groups that contain the local chassis |
  * | active_ha_groups | and the ones for which it is the active chassis. |
  * |                  | New and deleted groups and changes to the        |
  * |                  | reference chassis of the groups that don't       |
- * |                  | change active_ha_groups are handled without      |
- * |                  | changing any other runtime data.  Any other      |
+ * |                  | change active_ha_groups can be handled           |
+ * |                  | without changing any other runtime data. Other  |
  * |                  | change to a group that contains or contained the |
  * |                  | local chassis, or that is referenced by a port   |
  * |                  | binding of a local datapath, triggers the full   |
  * |                  | recompute of runtime data engine and hence the   |
  * |                  | tracked data doesn't track them.                 |
+ *  ---------------------------------------------------------------------
+ * | ref_ha_groups    | HA chassis groups that list the local chassis    |
+ * |                  | in ref_chassis. Losing a reference can trigger  |
+ * |                  | a recompute to remove stale local datapaths.    |
  *  ---------------------------------------------------------------------
  *
  */
@@ -1491,6 +1495,7 @@ en_runtime_data_clear_tracked_data(void *data_)
     tracked_datapaths_destroy(&data->tracked_dp_bindings);
     hmap_init(&data->tracked_dp_bindings);
     data->local_lports_changed = false;
+    data->local_ha_ref_removed = false;
     data->tracked = false;
 }
 
@@ -1506,6 +1511,7 @@ en_runtime_data_init(struct engine_node *node OVS_UNUSED,
     sset_init(&data->active_tunnels);
     uuidset_init(&data->local_ha_groups);
     uuidset_init(&data->active_ha_groups);
+    uuidset_init(&data->ref_ha_groups);
     hmap_init(&data->qos_map);
     smap_init(&data->local_iface_ids);
     local_binding_data_init(&data->lbinding_data);
@@ -1528,6 +1534,7 @@ en_runtime_data_cleanup(void *data)
     sset_destroy(&rt_data->active_tunnels);
     uuidset_destroy(&rt_data->local_ha_groups);
     uuidset_destroy(&rt_data->active_ha_groups);
+    uuidset_destroy(&rt_data->ref_ha_groups);
     destroy_qos_map(&rt_data->qos_map);
     smap_destroy(&rt_data->local_iface_ids);
     local_datapaths_destroy(&rt_data->local_datapaths);
@@ -1632,18 +1639,13 @@ init_binding_ctx(struct engine_node *node,
     b_ctx_out->localnet_learn_fdb = rt_data->localnet_learn_fdb;
     b_ctx_out->localnet_learn_fdb_changed = false;
     b_ctx_out->tunnel_ifaces_changed = false;
+    b_ctx_out->tunnel_ifaces_non_bfd_changed = false;
 }
 
-/* Calculates the set of 'active_tunnels', the set of HA chassis groups
- * that contain the local chassis ('local_ha_groups') and the subset of
- * them for which the local chassis is the active one ('active_ha_groups').
- */
 static void
-runtime_data_calculate_active_ha(struct engine_node *node,
-                                 const struct binding_ctx_in *b_ctx_in,
-                                 struct sset *active_tunnels,
-                                 struct uuidset *local_ha_groups,
-                                 struct uuidset *active_ha_groups)
+runtime_data_calculate_active_tunnels(struct engine_node *node,
+                                      const struct binding_ctx_in *b_ctx_in,
+                                      struct sset *active_tunnels)
 {
     struct ed_type_ofctrl_is_connected *ed_ofctrl_is_connected =
         engine_get_input_data("ofctrl_is_connected", node);
@@ -1657,67 +1659,37 @@ runtime_data_calculate_active_ha(struct engine_node *node,
          * connected. */
         bfd_calculate_active_tunnels(b_ctx_in->br_int, active_tunnels);
     }
-
-    const struct sbrec_ha_chassis_group_table *ha_ch_grp_table =
-        EN_OVSDB_GET(engine_get_input("SB_ha_chassis_group", node));
-    ha_chassis_groups_collect_local(ha_ch_grp_table, active_tunnels,
-                                    b_ctx_in->chassis_rec, local_ha_groups,
-                                    active_ha_groups);
 }
 
-static bool
-ha_groups_equal(const struct uuidset *a, const struct uuidset *b)
-{
-    if (uuidset_count(a) != uuidset_count(b)) {
-        return false;
-    }
-
-    const struct uuidset_node *node;
-    UUIDSET_FOR_EACH (node, a) {
-        if (!uuidset_contains(b, &node->uuid)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* Recalculates the active tunnels.  Returns false if the local chassis
- * doesn't belong to any HA chassis group or if this changes the set of HA
- * chassis groups for which the local chassis is the active one, in which
- * case the runtime data must be recomputed.  Otherwise updates
- * 'rt_data->active_tunnels' and returns true. */
+/* Refresh the active tunnels if local HA ownership stays the same. The
+ * SB_ha_chassis_group handler has already handled HA membership changes. */
 static bool
 runtime_data_handle_active_tunnels(struct engine_node *node,
                                    struct ed_type_runtime_data *rt_data,
                                    const struct binding_ctx_in *b_ctx_in)
 {
-    if (uuidset_is_empty(&rt_data->local_ha_groups)) {
-        /* The local chassis is not an HA chassis, so BFD is enabled on its
-         * tunnels only while it is a reference chassis, i.e., while it has
-         * datapaths of distributed gateway ports local.  Recompute in that
-         * case, as removing datapaths that are no longer local is not
-         * supported incrementally. */
-        return false;
-    }
-
     struct sset active_tunnels = SSET_INITIALIZER(&active_tunnels);
-    struct uuidset local_ha_groups = UUIDSET_INITIALIZER(&local_ha_groups);
-    struct uuidset active_ha_groups =
-        UUIDSET_INITIALIZER(&active_ha_groups);
+    runtime_data_calculate_active_tunnels(node, b_ctx_in, &active_tunnels);
 
-    runtime_data_calculate_active_ha(node, b_ctx_in, &active_tunnels,
-                                     &local_ha_groups, &active_ha_groups);
-
-    bool handled = ha_groups_equal(&active_ha_groups,
-                                  &rt_data->active_ha_groups);
-    if (handled) {
-        sset_swap(&active_tunnels, &rt_data->active_tunnels);
+    const struct sbrec_ha_chassis_group_table *ha_ch_grp_table =
+        EN_OVSDB_GET(engine_get_input("SB_ha_chassis_group", node));
+    const struct uuidset_node *group;
+    UUIDSET_FOR_EACH (group, &rt_data->local_ha_groups) {
+        const struct sbrec_ha_chassis_group *ha_ch_grp =
+            sbrec_ha_chassis_group_table_get_for_uuid(ha_ch_grp_table,
+                                                      &group->uuid);
+        bool is_active = ha_chassis_group_is_active(ha_ch_grp, &active_tunnels,
+                                                    b_ctx_in->chassis_rec);
+        if (is_active != uuidset_contains(&rt_data->active_ha_groups,
+                                          &group->uuid)) {
+            sset_destroy(&active_tunnels);
+            return false;
+        }
     }
 
+    sset_swap(&active_tunnels, &rt_data->active_tunnels);
     sset_destroy(&active_tunnels);
-    uuidset_destroy(&local_ha_groups);
-    uuidset_destroy(&active_ha_groups);
-    return handled;
+    return true;
 }
 
 static enum engine_node_state
@@ -1745,6 +1717,7 @@ en_runtime_data_run(const struct engine_context *eng_ctx,
         sset_destroy(active_tunnels);
         uuidset_clear(&rt_data->local_ha_groups);
         uuidset_clear(&rt_data->active_ha_groups);
+        uuidset_clear(&rt_data->ref_ha_groups);
         destroy_qos_map(&rt_data->qos_map);
         smap_destroy(&rt_data->local_iface_ids);
         hmap_init(local_datapaths);
@@ -1764,9 +1737,14 @@ en_runtime_data_run(const struct engine_context *eng_ctx,
     struct binding_ctx_out b_ctx_out;
     init_binding_ctx(node, rt_data, &b_ctx_in, &b_ctx_out, eng_ctx);
 
-    runtime_data_calculate_active_ha(node, &b_ctx_in, active_tunnels,
-                                     &rt_data->local_ha_groups,
-                                     &rt_data->active_ha_groups);
+    runtime_data_calculate_active_tunnels(node, &b_ctx_in, active_tunnels);
+    const struct sbrec_ha_chassis_group_table *ha_ch_grp_table =
+        EN_OVSDB_GET(engine_get_input("SB_ha_chassis_group", node));
+    ha_chassis_groups_collect_local(ha_ch_grp_table, active_tunnels,
+                                    b_ctx_in.chassis_rec,
+                                    &rt_data->local_ha_groups,
+                                    &rt_data->active_ha_groups,
+                                    &rt_data->ref_ha_groups);
 
     binding_run(&b_ctx_in, &b_ctx_out);
     rt_data->localnet_learn_fdb = b_ctx_out.localnet_learn_fdb;
@@ -1860,6 +1838,17 @@ runtime_data_ovs_interface_shadow_handler(const struct engine_context *eng_ctx,
         return EN_UNHANDLED;
     }
 
+    if ((!uuidset_is_empty(&rt_data->ref_ha_groups) ||
+         rt_data->local_ha_ref_removed) &&
+        binding_local_datapaths_need_recompute(&b_ctx_in, &b_ctx_out)) {
+        return EN_UNHANDLED;
+    }
+
+    if (b_ctx_out.tunnel_ifaces_non_bfd_changed &&
+        uuidset_is_empty(&rt_data->local_ha_groups)) {
+        return EN_UNHANDLED;
+    }
+
     if (b_ctx_out.tunnel_ifaces_changed &&
         !runtime_data_handle_active_tunnels(node, rt_data, &b_ctx_in)) {
         return EN_UNHANDLED;
@@ -1941,11 +1930,29 @@ runtime_data_sb_ha_chassis_group_handler(const struct engine_context *eng_ctx,
         const struct uuid *uuid = &ha_ch_grp->header_.uuid;
 
         if (sbrec_ha_chassis_group_is_deleted(ha_ch_grp)) {
+            if (uuidset_contains(&rt_data->ref_ha_groups, uuid)) {
+                return EN_UNHANDLED;
+            }
             /* Port bindings referencing a deleted group are handled by the
              * SB_port_binding handler. */
             uuidset_find_and_delete(&rt_data->local_ha_groups, uuid);
             uuidset_find_and_delete(&rt_data->active_ha_groups, uuid);
             continue;
+        }
+
+        if (ha_chassis_group_has_reference(ha_ch_grp, b_ctx_in.chassis_rec)) {
+            uuidset_insert(&rt_data->ref_ha_groups, uuid);
+        } else if (uuidset_contains(&rt_data->ref_ha_groups, uuid)) {
+            /* Skip another rebuild if the binding handlers already pruned
+             * the datapaths associated with this group. */
+            if (ha_chassis_group_is_referenced_locally(
+                    ha_ch_grp, &rt_data->local_datapaths,
+                    b_ctx_in.sbrec_port_binding_by_datapath)) {
+                return EN_UNHANDLED;
+            }
+            uuidset_find_and_delete(&rt_data->ref_ha_groups, uuid);
+            /* Still check for a binding removal in the same OVS update. */
+            rt_data->local_ha_ref_removed = true;
         }
 
         bool is_local = ha_chassis_group_contains(ha_ch_grp,
@@ -2010,6 +2017,15 @@ runtime_data_sb_port_binding_handler(const struct engine_context *eng_ctx,
     b_ctx_out.tracked_dp_bindings = &rt_data->tracked_dp_bindings;
 
     if (!binding_handle_port_binding_changes(&b_ctx_in, &b_ctx_out)) {
+        return EN_UNHANDLED;
+    }
+
+    /* Check reference chassis, which can no longer rely on a BFD update
+     * to prune stale datapaths. If OVS interfaces also changed, check the
+     * final set of local bindings in the OVS interface handler. */
+    if (!uuidset_is_empty(&rt_data->ref_ha_groups) &&
+        !engine_node_changed(engine_get_input("ovs_interface_shadow", node)) &&
+        binding_local_datapaths_need_recompute(&b_ctx_in, &b_ctx_out)) {
         return EN_UNHANDLED;
     }
 
@@ -8206,6 +8222,9 @@ inc_proc_ovn_controller_init(
     /* The OVS interface handler for runtime_data changes MUST be executed
      * after the sb_port_binding_handler as port_binding deletes must be
      * processed first.
+     *
+     * It must also run after the HA group handler to validate any tunnel
+     * updates against the current HA group membership.
      *
      * runtime_data needs to access the OVS Port data and hence a noop
      * handler.

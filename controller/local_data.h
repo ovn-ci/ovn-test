@@ -124,6 +124,7 @@ struct tracked_datapath {
     struct hmap_node node;
     const struct sbrec_datapath_binding *dp;
     enum en_tracked_resource_type tracked_type;
+    bool local_vif_removed;
     struct shash lports; /* shash of struct tracked_binding_lport. */
 };
 
@@ -132,9 +133,9 @@ struct tracked_datapath * tracked_datapath_add(
     struct hmap *tracked_datapaths);
 struct tracked_datapath *tracked_datapath_find(
     struct hmap *tracked_datapaths, const struct sbrec_datapath_binding *);
-void tracked_datapath_lport_add(const struct sbrec_port_binding *,
-                                enum en_tracked_resource_type,
-                                struct hmap *tracked_datapaths);
+struct tracked_datapath *tracked_datapath_lport_add(
+    const struct sbrec_port_binding *, enum en_tracked_resource_type,
+    struct hmap *tracked_datapaths);
 void tracked_datapaths_clear(struct hmap *tracked_datapaths);
 void tracked_datapaths_destroy(struct hmap *tracked_datapaths);
 

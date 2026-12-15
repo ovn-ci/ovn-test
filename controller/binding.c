@@ -66,6 +66,7 @@ static struct shash _qos_ports = SHASH_INITIALIZER(&_qos_ports);
 static void
 remove_additional_chassis(const struct sbrec_port_binding *pb,
                           const struct sbrec_chassis *chassis_rec);
+static bool is_lport_type_vif(enum en_lport_type);
 
 struct sset *
 get_postponed_ports(void)
@@ -717,7 +718,7 @@ update_related_lport(const struct sbrec_port_binding *pb,
 /* Remove a port binding id from the set of locally relevant lports.
  * Also track if the set has changed.
  */
-static void
+static struct tracked_datapath *
 remove_related_lport(const struct sbrec_port_binding *pb,
                      struct binding_ctx_out *b_ctx)
 {
@@ -731,10 +732,15 @@ remove_related_lport(const struct sbrec_port_binding *pb,
 
         if (b_ctx->tracked_dp_bindings) {
             /* Add the 'pb' to the tracked_datapaths. */
-            tracked_datapath_lport_add(pb, TRACKED_RESOURCE_REMOVED,
-                                       b_ctx->tracked_dp_bindings);
+            struct tracked_datapath *tracked_dp = tracked_datapath_lport_add(
+                pb, TRACKED_RESOURCE_REMOVED, b_ctx->tracked_dp_bindings);
+            if (is_lport_type_vif(get_lport_type(pb))) {
+                tracked_dp->local_vif_removed = true;
+            }
+            return tracked_dp;
         }
     }
+    return NULL;
 }
 
 /*
@@ -1623,6 +1629,12 @@ is_lport_type_child(enum en_lport_type type)
     return type == LP_CONTAINER || type == LP_VIRTUAL || type == LP_MIRROR;
 }
 
+static bool
+is_lport_type_vif(enum en_lport_type type)
+{
+    return type == LP_VIF || is_lport_type_child(type);
+}
+
 /* Returns 'true' if the 'lbinding' has binding lports of type
  * LP_CONTAINER/LP_MIRROR, 'false' otherwise. */
 static bool
@@ -2082,13 +2094,20 @@ consider_nonvif_lport_(const struct sbrec_port_binding *pb,
 }
 
 static bool
+is_local_gateway(const struct sbrec_port_binding *pb, const char *option,
+                 const struct sbrec_chassis *chassis)
+{
+    const char *chassis_id = smap_get(&pb->options, option);
+    return chassis_id && !strcmp(chassis_id, chassis->name);
+}
+
+static bool
 consider_l2gw_lport(const struct sbrec_port_binding *pb,
                     struct binding_ctx_in *b_ctx_in,
                     struct binding_ctx_out *b_ctx_out)
 {
-    const char *chassis_id = smap_get(&pb->options, "l2gateway-chassis");
-    bool our_chassis = chassis_id && !strcmp(chassis_id,
-                                             b_ctx_in->chassis_rec->name);
+    bool our_chassis = is_local_gateway(pb, "l2gateway-chassis",
+                                        b_ctx_in->chassis_rec);
 
     return consider_nonvif_lport_(pb, our_chassis, false, b_ctx_in, b_ctx_out);
 }
@@ -2098,9 +2117,8 @@ consider_l3gw_lport(const struct sbrec_port_binding *pb,
                     struct binding_ctx_in *b_ctx_in,
                     struct binding_ctx_out *b_ctx_out)
 {
-    const char *chassis_id = smap_get(&pb->options, "l3gateway-chassis");
-    bool our_chassis = chassis_id && !strcmp(chassis_id,
-                                             b_ctx_in->chassis_rec->name);
+    bool our_chassis = is_local_gateway(pb, "l3gateway-chassis",
+                                        b_ctx_in->chassis_rec);
 
     return consider_nonvif_lport_(pb, our_chassis, false, b_ctx_in, b_ctx_out);
 }
@@ -2703,6 +2721,28 @@ is_iface_tunnel(const struct ovsrec_interface *iface_rec)
     return smap_get(&iface_rec->options, "remote_ip") != NULL;
 }
 
+/* Return true for an existing interface with only tracked BFD updates. */
+static bool
+ovs_interface_only_bfd_updated(const struct ovsrec_interface *iface_rec)
+{
+    if (ovsrec_interface_is_new(iface_rec) ||
+        ovsrec_interface_is_deleted(iface_rec) ||
+        (!ovsrec_interface_is_updated(iface_rec, OVSREC_INTERFACE_COL_BFD) &&
+         !ovsrec_interface_is_updated(iface_rec,
+                                      OVSREC_INTERFACE_COL_BFD_STATUS))) {
+        return false;
+    }
+
+    for (size_t i = 0; i < OVSREC_INTERFACE_N_COLUMNS; i++) {
+        if (i != OVSREC_INTERFACE_COL_BFD &&
+            i != OVSREC_INTERFACE_COL_BFD_STATUS &&
+            ovsrec_interface_is_updated(iface_rec, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool
 is_iface_vif(const struct ovsrec_interface *iface_rec)
 {
@@ -2835,6 +2875,8 @@ binding_handle_ovs_interface_changes(struct binding_ctx_in *b_ctx_in,
             /* Tunnel interfaces are only relevant for the active tunnels
              * which the caller is expected to recalculate. */
             b_ctx_out->tunnel_ifaces_changed = true;
+            b_ctx_out->tunnel_ifaces_non_bfd_changed |=
+                !ovs_interface_only_bfd_updated(iface_rec);
             continue;
         }
         if (!iface_id && !old_iface_id && !is_iface_vif(iface_rec)) {
@@ -3173,6 +3215,13 @@ handle_updated_port(struct binding_ctx_in *b_ctx_in,
         ovs_assert(b_lport->pb == pb);
 
         if (b_lport->type != lport_type) {
+            if (is_lport_type_vif(b_lport->type)) {
+                struct tracked_datapath *tracked_dp =
+                    remove_related_lport(pb, b_ctx_out);
+                if (tracked_dp) {
+                    tracked_dp->local_vif_removed = true;
+                }
+            }
             b_lport->type = lport_type;
         }
 
@@ -3527,6 +3576,65 @@ delete_done:
     shash_destroy(&bridge_mappings);
 
     return handled;
+}
+
+/* A direct local binding keeps this datapath and its reachable peers local.
+ * Check the affected datapath's bindings after applying the tracked changes.
+ * Leave traversal and pruning of peers to binding_run() if the last direct
+ * binding was removed. */
+static bool
+datapath_has_local_binding(const struct sbrec_datapath_binding *dp,
+                           const struct binding_ctx_in *b_ctx_in,
+                           const struct binding_ctx_out *b_ctx_out)
+{
+    struct ovsdb_idl_index *by_datapath =
+        b_ctx_in->sbrec_port_binding_by_datapath;
+    struct sbrec_port_binding *target =
+        sbrec_port_binding_index_init_row(by_datapath);
+    sbrec_port_binding_index_set_datapath(target, dp);
+
+    const struct sbrec_chassis *chassis = b_ctx_in->chassis_rec;
+    const struct sbrec_port_binding *pb;
+    bool found = false;
+    SBREC_PORT_BINDING_FOR_EACH_EQUAL (pb, target, by_datapath) {
+        enum en_lport_type type = get_lport_type(pb);
+        if (is_lport_type_vif(type)) {
+            const struct binding_lport *b_lport = binding_lport_find(
+                &b_ctx_out->lbinding_data->lports, pb->logical_port);
+            char key[16];
+            get_unique_lport_key(dp->tunnel_key, pb->tunnel_key,
+                                 key, sizeof key);
+            found = b_lport && b_lport->type == type && b_lport->pb == pb &&
+                    is_lbinding_set(b_lport->lbinding) &&
+                    sset_contains(&b_ctx_out->related_lports->lport_ids, key);
+        } else if (type == LP_L2GATEWAY) {
+            found = is_local_gateway(pb, "l2gateway-chassis", chassis);
+        } else if (type == LP_L3GATEWAY) {
+            found = is_local_gateway(pb, "l3gateway-chassis", chassis);
+        } else if (type == LP_CHASSISREDIRECT || type == LP_EXTERNAL) {
+            found = ha_chassis_group_contains(pb->ha_chassis_group, chassis);
+        }
+        if (found) {
+            break;
+        }
+    }
+    sbrec_port_binding_index_destroy_row(target);
+    return found;
+}
+
+bool
+binding_local_datapaths_need_recompute(const struct binding_ctx_in *b_ctx_in,
+                                       const struct binding_ctx_out *b_ctx_out)
+{
+    const struct tracked_datapath *tracked_dp;
+    HMAP_FOR_EACH (tracked_dp, node, b_ctx_out->tracked_dp_bindings) {
+        if (tracked_dp->local_vif_removed &&
+            !sbrec_datapath_binding_is_deleted(tracked_dp->dp) &&
+            !datapath_has_local_binding(tracked_dp->dp, b_ctx_in, b_ctx_out)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Static functions for local_lbindind and binding_lport. */

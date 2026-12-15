@@ -218,17 +218,34 @@ ha_chassis_group_contains(
     return false;
 }
 
+bool
+ha_chassis_group_has_reference(
+    const struct sbrec_ha_chassis_group *ha_ch_grp,
+    const struct sbrec_chassis *chassis)
+{
+    if (chassis) {
+        for (size_t i = 0; i < ha_ch_grp->n_ref_chassis; i++) {
+            if (ha_ch_grp->ref_chassis[i] == chassis) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Adds to 'local_groups' the UUID of every HA chassis group in
  * 'ha_ch_grp_table' that contains 'local_chassis' and to 'active_groups'
  * the UUID of every such group for which 'local_chassis' is currently the
- * active chassis, given the set of 'active_tunnels'. */
+ * active chassis, given the set of 'active_tunnels'. Adds to 'ref_groups'
+ * the UUID of every group that lists 'local_chassis' in 'ref_chassis'. */
 void
 ha_chassis_groups_collect_local(
     const struct sbrec_ha_chassis_group_table *ha_ch_grp_table,
     const struct sset *active_tunnels,
     const struct sbrec_chassis *local_chassis,
     struct uuidset *local_groups,
-    struct uuidset *active_groups)
+    struct uuidset *active_groups,
+    struct uuidset *ref_groups)
 {
     if (!local_chassis) {
         return;
@@ -236,6 +253,9 @@ ha_chassis_groups_collect_local(
 
     const struct sbrec_ha_chassis_group *ha_ch_grp;
     SBREC_HA_CHASSIS_GROUP_TABLE_FOR_EACH (ha_ch_grp, ha_ch_grp_table) {
+        if (ha_chassis_group_has_reference(ha_ch_grp, local_chassis)) {
+            uuidset_insert(ref_groups, &ha_ch_grp->header_.uuid);
+        }
         if (!ha_chassis_group_contains(ha_ch_grp, local_chassis)) {
             continue;
         }

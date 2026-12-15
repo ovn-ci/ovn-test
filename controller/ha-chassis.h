@@ -43,12 +43,17 @@ bool ha_chassis_group_contains(
     const struct sbrec_ha_chassis_group *ha_chassis_grp,
     const struct sbrec_chassis *chassis);
 
+bool ha_chassis_group_has_reference(
+    const struct sbrec_ha_chassis_group *ha_ch_grp,
+    const struct sbrec_chassis *chassis);
+
 void ha_chassis_groups_collect_local(
     const struct sbrec_ha_chassis_group_table *ha_ch_grp_table,
     const struct sset *active_tunnels,
     const struct sbrec_chassis *local_chassis,
     struct uuidset *local_groups,
-    struct uuidset *active_groups);
+    struct uuidset *active_groups,
+    struct uuidset *ref_groups);
 
 struct ha_chassis_ordered *ha_chassis_get_ordered(
     const struct sbrec_ha_chassis_group *ha_chassis_grp);
