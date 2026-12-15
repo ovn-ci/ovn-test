@@ -943,6 +943,10 @@ parse_dynamic_routing_redistribute(
             out |= DRRM_IC_DYNAMIC;
             continue;
         }
+        if (!strcmp(token, "connected-peer")) {
+            out |= DRRM_CONNECTED_PEER;
+            continue;
+        }
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl,
                      "unknown dynamic-routing-redistribute option '%s' on %s",
@@ -13017,11 +13021,12 @@ get_route_offset(enum route_source source,
 
     case ROUTE_SOURCE_NAT:
     case ROUTE_SOURCE_LB:
+    case ROUTE_SOURCE_CONNECTED_PEER:
         /* Priority offset for forwarding routes installed by
-         * redistribute={lb,nat}. Placed above LEARNED so dynamically
-         * learned routes for the same prefix cannot displace the locally
-         * known nexthop, and below STATIC so operator-installed routes
-         * still win. */
+         * redistribute={lb,nat,connected-peer}. Placed above LEARNED so
+         * dynamically learned routes for the same prefix cannot displace
+         * the locally known nexthop, and below STATIC so operator-installed
+         * routes still win. */
         return ROUTE_PRIO_OFFSET_REDISTRIBUTE;
 
     case ROUTE_SOURCE_LEARNED:

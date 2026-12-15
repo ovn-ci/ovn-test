@@ -354,7 +354,8 @@ struct mcast_port_info {
     DRR_MODE(STATIC,            2) \
     DRR_MODE(NAT,               3) \
     DRR_MODE(LB,                4) \
-    DRR_MODE(IC_DYNAMIC,        5)
+    DRR_MODE(IC_DYNAMIC,        5) \
+    DRR_MODE(CONNECTED_PEER,    6)
 
 enum dynamic_routing_redistribute_mode_bits {
 #define DRR_MODE(PROTOCOL, BIT) DRRM_##PROTOCOL##_BIT = BIT,
@@ -836,6 +837,10 @@ enum route_source {
     ROUTE_SOURCE_CONNECTED_AS_HOST,
     /* The route is derived from an ovn-controller and advertised to IC. */
     ROUTE_SOURCE_IC_DYNAMIC,
+    /* The route is a network of a neighbor logical router (directly peered
+     * or attached to the same logical switch) whose LRP opted in with
+     * options:dynamic-routing-export-to-peers. */
+    ROUTE_SOURCE_CONNECTED_PEER,
 };
 
 struct parsed_route {
