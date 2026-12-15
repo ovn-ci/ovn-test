@@ -70,12 +70,16 @@ struct ovs_chassis_cfg {
     struct ds iface_types;
     /* Is this chassis an interconnection gateway. */
     bool is_interconn;
-    /* Does OVS support sampling with ids taken from registers? */
-    bool sample_with_regs;
-    /* Does OVS support flushing CT zones using label/mark? */
-    bool ct_label_flush;
-    /* Does OVS support 32 registers (reg16..reg31)? */
-    bool reg32;
+};
+
+/* Chassis options that are learned from OpenFlow probes. */
+static const struct {
+    const char *key;
+    enum ovs_feature_value feature;
+} chassis_ovs_features[] = {
+    { OVN_FEATURE_SAMPLE_WITH_REGISTERS, OVS_SAMPLE_REG_SUPPORT },
+    { OVN_FEATURE_CT_LABEL_FLUSH, OVS_CT_LABEL_FLUSH_SUPPORT },
+    { OVN_FEATURE_REG32, OVS_REG32_SUPPORT },
 };
 
 enum chassis_update_status {
@@ -380,11 +384,6 @@ chassis_parse_ovs_config(const struct ovsrec_open_vswitch_table *ovs_table,
                                   &ovs_cfg->iface_types);
 
     ovs_cfg->is_interconn = get_is_interconn(&cfg->external_ids, chassis_id);
-    ovs_cfg->sample_with_regs =
-        ovs_feature_is_supported(OVS_SAMPLE_REG_SUPPORT);
-    ovs_cfg->ct_label_flush =
-        ovs_feature_is_supported(OVS_CT_LABEL_FLUSH_SUPPORT);
-    ovs_cfg->reg32 = ovs_feature_is_supported(OVS_REG32_SUPPORT);
 
     return true;
 }
@@ -418,13 +417,19 @@ chassis_build_other_config(const struct ovs_chassis_cfg *ovs_cfg,
     smap_replace(config, OVN_FEATURE_LS_DPG_COLUMN, "true");
     smap_replace(config, OVN_FEATURE_CT_COMMIT_NAT_V2, "true");
     smap_replace(config, OVN_FEATURE_CT_COMMIT_TO_ZONE, "true");
-    smap_replace(config, OVN_FEATURE_SAMPLE_WITH_REGISTERS,
-                 ovs_cfg->sample_with_regs ? "true" : "false");
     smap_replace(config, OVN_FEATURE_CT_NEXT_ZONE, "true");
-    smap_replace(config, OVN_FEATURE_CT_LABEL_FLUSH,
-                 ovs_cfg->ct_label_flush ? "true" :"false");
     smap_replace(config, OVN_FEATURE_CT_STATE_SAVE, "true");
-    smap_replace(config, OVN_FEATURE_REG32, ovs_cfg->reg32 ? "true" : "false");
+
+    /* Keep any previously advertised values until the probes complete.
+     * For a new chassis, northd treats an absent feature as unsupported. */
+    if (ovs_feature_set_discovered()) {
+        for (size_t i = 0; i < ARRAY_SIZE(chassis_ovs_features); i++) {
+            bool supported = ovs_feature_is_supported(
+                chassis_ovs_features[i].feature);
+            smap_replace(config, chassis_ovs_features[i].key,
+                         supported ? "true" : "false");
+        }
+    }
 }
 
 /*
@@ -571,25 +576,9 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
         return true;
     }
 
-    bool chassis_sample_with_regs =
-        smap_get_bool(&chassis_rec->other_config,
-                      OVN_FEATURE_SAMPLE_WITH_REGISTERS,
-                      false);
-    if (chassis_sample_with_regs != ovs_cfg->sample_with_regs) {
-        return true;
-    }
-
     if (!smap_get_bool(&chassis_rec->other_config,
                        OVN_FEATURE_CT_NEXT_ZONE,
                        false)) {
-        return true;
-    }
-
-    bool chassis_ct_label_flush =
-        smap_get_bool(&chassis_rec->other_config,
-                      OVN_FEATURE_CT_LABEL_FLUSH,
-                      false);
-    if (chassis_ct_label_flush != ovs_cfg->ct_label_flush) {
         return true;
     }
 
@@ -598,10 +587,16 @@ chassis_other_config_changed(const struct ovs_chassis_cfg *ovs_cfg,
         return true;
     }
 
-    bool chassis_reg32 =
-        smap_get_bool(&chassis_rec->other_config, OVN_FEATURE_REG32, false);
-    if (chassis_reg32 != ovs_cfg->reg32) {
-        return true;
+    if (ovs_feature_set_discovered()) {
+        for (size_t i = 0; i < ARRAY_SIZE(chassis_ovs_features); i++) {
+            bool supported = ovs_feature_is_supported(
+                chassis_ovs_features[i].feature);
+            bool published = smap_get_bool(&chassis_rec->other_config,
+                                           chassis_ovs_features[i].key, false);
+            if (published != supported) {
+                return true;
+            }
+        }
     }
 
     return false;
@@ -782,11 +777,11 @@ update_supported_sset(struct sset *supported)
     sset_add(supported, OVN_FEATURE_LS_DPG_COLUMN);
     sset_add(supported, OVN_FEATURE_CT_COMMIT_NAT_V2);
     sset_add(supported, OVN_FEATURE_CT_COMMIT_TO_ZONE);
-    sset_add(supported, OVN_FEATURE_SAMPLE_WITH_REGISTERS);
     sset_add(supported, OVN_FEATURE_CT_NEXT_ZONE);
-    sset_add(supported, OVN_FEATURE_CT_LABEL_FLUSH);
     sset_add(supported, OVN_FEATURE_CT_STATE_SAVE);
-    sset_add(supported, OVN_FEATURE_REG32);
+    for (size_t i = 0; i < ARRAY_SIZE(chassis_ovs_features); i++) {
+        sset_add(supported, chassis_ovs_features[i].key);
+    }
 }
 
 static void

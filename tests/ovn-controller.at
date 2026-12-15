@@ -762,6 +762,81 @@ OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
 
+AT_SETUP([ovn-controller - preserves chassis features during OVS discovery])
+AT_KEYWORDS([features chassis-feature-discovery])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovn-nbctl --wait=hv sync
+
+chassis_feature() {
+    local value
+    value=$(ovn-sbctl --if-exists get Chassis hv1 other_config:$1)
+    if test "$value" = '"true"'; then
+        echo true
+    else
+        echo false
+    fi
+}
+
+sample=$(chassis_feature ovn-sample-with-registers)
+flush=$(chassis_feature ct-label-flush)
+reg32=$(chassis_feature ovn-32-registers)
+
+OVN_CONTROLLER_EXIT([hv1], [--restart])
+OVS_APP_EXIT_AND_WAIT([ovs-vswitchd])
+
+# Model a previous controller that advertised these features. The new controller
+# can publish other configuration while the OpenFlow socket is unavailable.
+check ovn-sbctl set Chassis hv1 other_config:ovn-sample-with-registers=true \
+    other_config:ct-label-flush=true other_config:ovn-32-registers=true
+check ovs-vsctl --no-wait set Open_vSwitch . \
+    external_ids:ovn-bridge-mappings=phys:br-phys
+start_daemon ovn-controller
+wait_row_count Chassis 1 name=hv1 \
+    'other_config:ovn-bridge-mappings="phys:br-phys"'
+check_row_count Chassis 1 name=hv1 other_config:ovn-sample-with-registers=true \
+    other_config:ct-label-flush=true other_config:ovn-32-registers=true
+
+# The next completed probe may supersede an advertised value. Use the opposite
+# of the OVS instance's measured values to verify that discovery republishes
+# each capability, including any that are unsupported.
+new_sample=false
+new_flush=false
+new_reg32=false
+test "$sample" = true || new_sample=true
+test "$flush" = true || new_flush=true
+test "$reg32" = true || new_reg32=true
+check ovn-sbctl set Chassis hv1 other_config:ovn-sample-with-registers=$new_sample \
+    other_config:ct-label-flush=$new_flush other_config:ovn-32-registers=$new_reg32
+start_daemon ovs-vswitchd --enable-dummy=system -vvconn -vofproto_dpif -vunixctl
+wait_row_count Chassis 1 name=hv1 other_config:ovn-sample-with-registers=$sample \
+    other_config:ct-label-flush=$flush other_config:ovn-32-registers=$reg32
+
+# An equivalent representation must not trigger a Chassis.other_config
+# write. Wait for a controller iteration after each Southbound change.
+for feature in ovn-sample-with-registers ct-label-flush ovn-32-registers; do
+    if test "$(chassis_feature "$feature")" = true; then
+        check ovn-sbctl set Chassis hv1 other_config:$feature=TRUE
+        check ovn-nbctl --wait=hv sync
+        check_row_count Chassis 1 name=hv1 other_config:$feature=TRUE
+    else
+        check ovn-sbctl remove Chassis hv1 other_config "$feature"
+        check ovn-nbctl --wait=hv sync
+        AT_CHECK([value=$(ovn-sbctl --if-exists get Chassis hv1 \
+            other_config:$feature) && test -z "$value"])
+    fi
+done
+
+OVN_CLEANUP([hv1
+/Connection refused/d
+])
+AT_CLEANUP
+
 # Test that changes of a port binding from one type to another doesn'that
 # result in any ovn-controller asserts or crashes.
 AT_SETUP([ovn-controller - port binding type change handling])

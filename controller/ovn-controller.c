@@ -9007,25 +9007,8 @@ main(int argc, char *argv[])
                     sbrec_logical_flow_table_get(ovnsb_idl_loop.idl));
             }
 
-            /* Contains the transport zones that this Chassis belongs to */
-            struct sset transport_zones = SSET_INITIALIZER(&transport_zones);
-            sset_from_delimited_string(&transport_zones,
-                get_transport_zones(ovsrec_open_vswitch_table_get(
-                                    ovs_idl_loop.idl)), ",");
-
-            const char *chassis_id = get_ovs_chassis_id(ovs_table);
-            const struct sbrec_chassis *chassis = NULL;
-            const struct sbrec_chassis_private *chassis_private = NULL;
-            if (chassis_id) {
-                chassis = chassis_run(ovnsb_idl_txn, sbrec_chassis_by_name,
-                                      sbrec_chassis_private_by_name,
-                                      ovs_table, chassis_id,
-                                      br_int, &transport_zones,
-                                      &chassis_private,
-                                      sbrec_encaps_index_by_ip_and_type);
-            }
-
-            /* If any OVS feature support changed, force a full recompute.
+            /* Discover features before updating the Chassis advertisement.
+             * If any OVS feature support changed, force a full recompute.
              * 'br_int_dp' is valid only if an OVS transaction is possible.
              */
             if (ovs_idl_txn
@@ -9043,6 +9026,24 @@ main(int argc, char *argv[])
                                         ovs_feature_max_select_groups_get());
                 ovn_extend_table_reinit(&lflow_out_data->meter_table,
                                         ovs_feature_max_meters_get());
+            }
+
+            /* Contains the transport zones that this Chassis belongs to */
+            struct sset transport_zones = SSET_INITIALIZER(&transport_zones);
+            sset_from_delimited_string(&transport_zones,
+                get_transport_zones(ovsrec_open_vswitch_table_get(
+                                    ovs_idl_loop.idl)), ",");
+
+            const char *chassis_id = get_ovs_chassis_id(ovs_table);
+            const struct sbrec_chassis *chassis = NULL;
+            const struct sbrec_chassis_private *chassis_private = NULL;
+            if (chassis_id) {
+                chassis = chassis_run(ovnsb_idl_txn, sbrec_chassis_by_name,
+                                      sbrec_chassis_private_by_name,
+                                      ovs_table, chassis_id,
+                                      br_int, &transport_zones,
+                                      &chassis_private,
+                                      sbrec_encaps_index_by_ip_and_type);
             }
 
             if (br_int) {
