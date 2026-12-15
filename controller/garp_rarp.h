@@ -71,6 +71,9 @@ struct ed_type_garp_rarp {
 };
 
 void garp_rarp_run(struct garp_rarp_ctx_in *);
+bool garp_rarp_datapath_may_announce(
+    struct ovsdb_idl_index *sbrec_port_binding_by_datapath,
+    const struct sbrec_datapath_binding *);
 void garp_rarp_node_free(struct garp_rarp_node *);
 const struct garp_rarp_data *garp_rarp_get_data(void);
 bool garp_rarp_data_changed(void);

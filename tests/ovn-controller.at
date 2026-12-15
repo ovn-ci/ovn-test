@@ -4641,3 +4641,130 @@ OVN_CLEANUP([hv2], [hv1
 /No encap type and\/or ip on chassis 'hv1'. Deleting chassis/d])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - I-P for garp_rarp with nothing to announce])
+AT_KEYWORDS([garp_rarp_ip])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+
+# Routers with a VIF switch each.  Only lr0 is connected to the switch with
+# the localnet port for now.
+check ovn-nbctl ls-add public -- lsp-add-localnet-port public ln-public phys
+for i in 0 1 2; do
+    check ovn-nbctl lr-add lr$i                                        \
+        -- ls-add ls$i                                                 \
+        -- lrp-add lr$i lr$i-ls$i 00:00:00:00:ff:0$i 10.0.$i.1/24      \
+        -- lsp-add-router-port ls$i ls$i-lr$i lr$i-ls$i                \
+        -- lsp-add ls$i vm$i                                           \
+        -- lsp-set-addresses vm$i "00:00:00:00:00:0$i 10.0.$i.10"
+done
+
+connect_public() {
+    check ovn-nbctl --wait=hv                                          \
+        -- lrp-add lr$1 lr$1-public 00:00:00:00:fe:0$1 172.16.0.$1/24  \
+        -- lsp-add-router-port public public-lr$1 lr$1-public
+}
+
+check ovn-nbctl lrp-add lr0 lr0-public 00:00:00:00:fe:00 172.16.0.100/24 \
+    -- lsp-add-router-port public public-lr0 lr0-public
+check ovn-nbctl --wait=hv sync
+check as hv1 ovn-appctl -t ovn-controller vlog/set inc_proc_eng:file:dbg
+
+AS_BOX([First VIF makes the localnet switch local])
+as hv1 check ovs-vsctl add-port br-int vif0 \
+    -- set Interface vif0 external_ids:iface-id=vm0
+wait_for_ports_up vm0
+OVS_WAIT_UNTIL([test $(as hv1 ovs-vsctl get Interface \
+                patch-br-int-to-ln-public ofport) -gt 0])
+check ovn-nbctl --wait=hv sync
+
+# The port bindings of "public" arrive after it became local.
+AT_CHECK([grep 'node: garp_rarp, recompute' hv1/ovn-controller.log \
+          | grep -c 'failed handler for input SB_port_binding'], [1], [0
+])
+
+for i in 1 2; do
+    as hv1 check ovs-vsctl add-port br-int vif$i \
+        -- set Interface vif$i external_ids:iface-id=vm$i
+    wait_for_ports_up vm$i
+done
+check ovn-nbctl --wait=hv sync
+
+AS_BOX([New router port without NAT addresses])
+check as hv1 ovn-appctl -t ovn-controller inc-engine/clear-stats
+connect_public 1
+check_controller_engine_stats hv1 garp_rarp norecompute compute
+
+AS_BOX([VIF on the localnet switch])
+check ovn-nbctl --wait=hv lsp-add public vm-public \
+    -- lsp-set-addresses vm-public "00:00:00:00:00:aa 172.16.0.50"
+as hv1 check ovs-vsctl add-port br-int vif-public \
+    -- set Interface vif-public external_ids:iface-id=vm-public
+wait_for_ports_up vm-public
+wait_row_count MAC_Binding 1 logical_port=lr0-public ip=172.16.0.50
+wait_row_count MAC_Binding 1 logical_port=lr1-public ip=172.16.0.50
+
+# The address of the VIF must also be sent to a new peer router.
+connect_public 2
+wait_row_count MAC_Binding 1 logical_port=lr2-public ip=172.16.0.50
+
+AS_BOX([NAT addresses added later])
+check ovn-nbctl --wait=hv lsp-del vm-public
+check ovn-nbctl --wait=hv lrp-set-gateway-chassis lr0-public hv1
+wait_row_count MAC_Binding 1 logical_port=lr1-public ip=172.16.0.100
+
+# All the router ports of "public" use the same chassis MAC flow, so which one
+# is installed depends on the processing order.  Leave only one of them for
+# the flow comparison of the cleanup.
+check ovn-nbctl --wait=hv lsp-del public-lr1 -- lsp-del public-lr2
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - I-P for garp_rarp with two localnet ports])
+AT_KEYWORDS([garp_rarp_ip])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+
+check ovn-nbctl ls-add public                                          \
+    -- lsp-add-localnet-port public ln1 phys                           \
+    -- lsp-add public vm1                                              \
+    -- lsp-set-addresses vm1 "00:00:00:00:00:01 172.16.0.50"           \
+    -- lr-add lr0                                                      \
+    -- lrp-add lr0 lr0-public 00:00:00:00:fe:00 172.16.0.1/24          \
+    -- lsp-add-router-port public public-lr0 lr0-public
+as hv1 check ovs-vsctl add-port br-int vif1 \
+    -- set Interface vif1 external_ids:iface-id=vm1
+wait_for_ports_up vm1
+wait_row_count MAC_Binding 1 logical_port=lr0-public ip=172.16.0.50
+
+# ln2 only becomes the localnet port of "public" when it is updated after
+# ln1 is deleted.
+check ovn-nbctl --wait=hv lsp-add-localnet-port public ln2 phys
+check ovn-nbctl --wait=hv lsp-del ln1
+check ovn-sbctl --all destroy MAC_Binding
+check ovn-nbctl --wait=hv sync
+check_row_count MAC_Binding 0
+
+check ovn-nbctl --wait=hv set Logical_Switch_Port ln2 tag_request=10
+wait_row_count MAC_Binding 1 logical_port=lr0-public ip=172.16.0.50
+
+OVN_CLEANUP([hv1
+/localnet port 'ln1' already set for datapath/d])
+AT_CLEANUP
+])

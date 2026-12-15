@@ -6569,12 +6569,28 @@ en_garp_rarp_cleanup(void *data)
     garp_rarp_cleanup(data);
 }
 
+/* Returns true if 'pb' might have had addresses to announce before the
+ * change. */
+static bool
+garp_rarp_port_may_have_announced(const struct sbrec_port_binding *pb)
+{
+    if (sbrec_port_binding_is_deleted(pb)) {
+        return true;
+    }
+
+    return !sbrec_port_binding_is_new(pb) &&
+        (sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_TYPE) ||
+         sbrec_port_binding_is_updated(
+             pb, SBREC_PORT_BINDING_COL_NAT_ADDRESSES) ||
+         sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_OPTIONS));
+}
+
 static enum engine_input_handler_result
 garp_rarp_sb_port_binding_handler(const struct engine_context *eng_ctx,
                                   struct engine_node *node, void *data_)
 {
     /* We need to handle a change if there was change on a datapath with
-     * a localnet port.
+     * a localnet port and addresses to announce.
      * Also the ha_chassis status of a port binding might change. */
     struct ed_type_garp_rarp *data = data_;
 
@@ -6599,7 +6615,14 @@ garp_rarp_sb_port_binding_handler(const struct engine_context *eng_ctx,
         engine_ovsdb_node_get_index(
                 engine_get_input("SB_port_binding", node),
                 "name");
+    struct ovsdb_idl_index *sbrec_port_binding_by_datapath =
+        engine_ovsdb_node_get_index(
+                engine_get_input("SB_port_binding", node),
+                "datapath");
     struct controller_engine_ctx *ctrl_ctx = eng_ctx->client_ctx;
+
+    /* Last checked datapath with nothing to announce. */
+    const struct local_datapath *skip_ld = NULL;
 
     const struct sbrec_port_binding *pb;
     SBREC_PORT_BINDING_TABLE_FOR_EACH_TRACKED (pb, port_binding_table) {
@@ -6611,8 +6634,14 @@ garp_rarp_sb_port_binding_handler(const struct engine_context *eng_ctx,
         }
 
         if (ld->localnet_port) {
-            /* XXX: actually handle this incrementally. */
-            return EN_UNHANDLED;
+            if (garp_rarp_port_may_have_announced(pb) ||
+                (ld != skip_ld &&
+                 garp_rarp_datapath_may_announce(
+                     sbrec_port_binding_by_datapath, ld->datapath))) {
+                /* XXX: actually handle this incrementally. */
+                return EN_UNHANDLED;
+            }
+            skip_ld = ld;
         }
 
         if (sset_contains(&data->non_local_lports, pb->logical_port) &&
@@ -6677,12 +6706,16 @@ garp_rarp_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
      * 1. active_tunnels: There is currently not incremental processing for
      *    this in runtime_data. So we just fall back to a recompute.
      * 2. local_datapaths: This has incremental processing on the runtime_data
-     *    side. We are only interested in datapaths with a localnet port so
-     *    we just recompute if there is one in there. Otherwise the change is
-     *    irrelevant for us. */
+     *    side. We are only interested in datapaths with a localnet port and
+     *    addresses to announce so we just recompute if there is one in
+     *    there. Otherwise the change is irrelevant for us. */
 
     struct ed_type_runtime_data *rt_data =
             engine_get_input_data("runtime_data", node);
+    struct ovsdb_idl_index *sbrec_port_binding_by_datapath =
+        engine_ovsdb_node_get_index(
+                engine_get_input("SB_port_binding", node),
+                "datapath");
 
     /* There are no tracked data. Fall back to full recompute. */
     if (!rt_data->tracked) {
@@ -6705,8 +6738,12 @@ garp_rarp_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
         }
 
         if (ld->localnet_port) {
-            /* XXX: actually handle this incrementally. */
-            return EN_UNHANDLED;
+            if (garp_rarp_datapath_may_announce(
+                    sbrec_port_binding_by_datapath, ld->datapath)) {
+                /* XXX: actually handle this incrementally. */
+                return EN_UNHANDLED;
+            }
+            continue;
         }
 
         /* The localnet port might also have been removed. */

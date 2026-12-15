@@ -80,6 +80,42 @@ get_localnet_vifs_l3gwports(
     sbrec_port_binding_index_destroy_row(target);
 }
 
+/* Returns true if 'pb' can have addresses to announce.  Keep in sync with
+ * get_localnet_vifs_l3gwports(). */
+static bool
+garp_rarp_port_may_announce(const struct sbrec_port_binding *pb)
+{
+    if (!strcmp(pb->type, "l3gateway") || !strcmp(pb->type, "patch")) {
+        return pb->n_nat_addresses || smap_get(&pb->options, "nat-addresses");
+    }
+
+    return !strcmp(pb->type, "");
+}
+
+/* Returns true if any port of 'dp' can have addresses to announce. */
+bool
+garp_rarp_datapath_may_announce(
+    struct ovsdb_idl_index *sbrec_port_binding_by_datapath,
+    const struct sbrec_datapath_binding *dp)
+{
+    struct sbrec_port_binding *target = sbrec_port_binding_index_init_row(
+        sbrec_port_binding_by_datapath);
+    sbrec_port_binding_index_set_datapath(target, dp);
+
+    bool may_announce = false;
+    const struct sbrec_port_binding *pb;
+    SBREC_PORT_BINDING_FOR_EACH_EQUAL (pb, target,
+                                       sbrec_port_binding_by_datapath) {
+        if (garp_rarp_port_may_announce(pb)) {
+            may_announce = true;
+            break;
+        }
+    }
+    sbrec_port_binding_index_destroy_row(target);
+
+    return may_announce;
+}
+
 /* Extracts the mac, IPv4 and IPv6 addresses, and logical port from
  * 'addresses' which should be of the format 'MAC [IP1 IP2 ..]
  * [is_chassis_resident("LPORT_NAME")]', where IPn should be a valid IPv4
