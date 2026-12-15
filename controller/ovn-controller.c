@@ -9096,7 +9096,7 @@ main(int argc, char *argv[])
                     struct ed_type_route_exchange_status *rt_res =
                         engine_get_internal_data(&en_route_exchange_status);
                     rt_res->netlink_trigger_run =
-                        !!route_exchange_status_run();
+                        route_exchange_retry_due();
 
                     struct ed_type_neighbor_exchange_status *neigh_res =
                         engine_get_internal_data(&en_neighbor_exchange_status);

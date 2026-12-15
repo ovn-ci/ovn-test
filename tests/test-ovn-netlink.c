@@ -29,6 +29,8 @@
 #include "tests/test-utils.h"
 #include "timeval.h"
 
+#include "lib/ovn-sb-idl.h"
+
 #include "controller/host-if-monitor.h"
 #include "controller/neighbor-exchange.h"
 #include "controller/neighbor-exchange-netlink.h"
@@ -36,6 +38,7 @@
 #include "controller/ovn-netlink-notifier.h"
 #include "controller/neighbor.h"
 #include "controller/route.h"
+#include "controller/route-exchange.h"
 #include "controller/route-exchange-netlink.h"
 
 /* Script the dump transport and neighbor transactions.  The normal
@@ -56,6 +59,9 @@ static struct {
     int transact_error;
     unsigned int adds;
     unsigned int deletes;
+    bool links_active;       /* Script RTM_NEWLINK transactions. */
+    int link_error;          /* Error returned for RTM_NEWLINK. */
+    unsigned int link_adds;  /* Number of RTM_NEWLINK requests seen. */
 } nl_script;
 
 static _Thread_local long long int poll_wakeup_at;
@@ -134,6 +140,12 @@ int
 __wrap_nl_transact(int protocol, const struct ofpbuf *request,
                    struct ofpbuf **reply)
 {
+    if (nl_script.links_active
+        && nl_msg_nlmsghdr(request)->nlmsg_type == RTM_NEWLINK) {
+        ovs_assert(protocol == NETLINK_ROUTE && !reply);
+        nl_script.link_adds++;
+        return nl_script.link_error;
+    }
     if (!nl_script.current) {
         return __real_nl_transact(protocol, request, reply);
     }
@@ -617,6 +629,85 @@ test_neighbor_exchange_retry(struct ovs_cmdl_context *ctx OVS_UNUSED)
     struct sset none = SSET_INITIALIZER(&none);
     host_if_monitor_update_watches(&none);
     sset_destroy(&none);
+}
+
+static void
+test_route_exchange_retry(struct ovs_cmdl_context *ctx OVS_UNUSED)
+{
+    /* One datapath whose VRF OVN maintains.  Creating the VRF is the first
+     * Netlink operation of route_exchange_run(), so a scripted failure
+     * exercises the retry scheduling without touching the kernel. */
+    struct sbrec_datapath_binding db = {
+        .tunnel_key = 4242,
+    };
+    smap_init(&db.external_ids);
+    struct advertise_datapath_entry ad = {
+        .db = &db,
+        .maintain_vrf = true,
+        .vrf_name = "ovnvrf-retry",
+        .routes = HMAP_INITIALIZER(&ad.routes),
+        .bound_ports = SMAP_INITIALIZER(&ad.bound_ports),
+    };
+    struct hmap announce_routes = HMAP_INITIALIZER(&announce_routes);
+    hmap_insert(&announce_routes, &ad.node, 0);
+    struct hmap no_routes = HMAP_INITIALIZER(&no_routes);
+    struct vector watches = VECTOR_EMPTY_INITIALIZER(uint32_t);
+    struct route_exchange_ctx_in input = {
+        .announce_routes = &announce_routes,
+    };
+    struct route_exchange_ctx_out output = {
+        .route_table_watches = &watches,
+    };
+    struct route_exchange_state *state = route_exchange_state_create();
+
+    nl_script.links_active = true;
+    nl_script.link_error = EIO;
+    long long int now = time_msec();
+    poll_wakeup_at = 0;
+    route_exchange_run(state, &input, &output);
+    long long int retry_at = poll_wakeup_at;
+    ovs_assert(retry_at >= now + 1000 && retry_at <= time_msec() + 1000);
+    ovs_assert(nl_script.link_adds == 1);
+    poll_wakeup_at = 0;
+    ovs_assert(!route_exchange_retry_due());
+    ovs_assert(poll_wakeup_at == retry_at);
+    long long int deadline = time_msec() + 3000;
+    while (!route_exchange_retry_due() && time_msec() < deadline) {
+        poll_timer_wait_until(deadline);
+        poll_block();
+    }
+    ovs_assert(route_exchange_retry_due());
+
+    /* A persistent error must schedule another bounded retry. */
+    now = time_msec();
+    poll_wakeup_at = 0;
+    route_exchange_run(state, &input, &output);
+    retry_at = poll_wakeup_at;
+    ovs_assert(retry_at >= now + 1000 && retry_at <= time_msec() + 1000);
+    ovs_assert(nl_script.link_adds == 2);
+    poll_wakeup_at = 0;
+    ovs_assert(!route_exchange_retry_due());
+    ovs_assert(poll_wakeup_at == retry_at);
+
+    /* Another engine input may run synchronization before the deadline.
+     * A run without errors clears the pending retry. */
+    input.announce_routes = &no_routes;
+    poll_wakeup_at = 0;
+    route_exchange_run(state, &input, &output);
+    ovs_assert(nl_script.link_adds == 2);
+    ovs_assert(!route_exchange_retry_due());
+    ovs_assert(!poll_wakeup_at);
+
+    nl_script.links_active = false;
+    route_exchange_state_destroy(state);
+    route_exchange_destroy();
+    vector_destroy(&watches);
+    hmap_destroy(&no_routes);
+    hmap_remove(&announce_routes, &ad.node);
+    hmap_destroy(&announce_routes);
+    hmap_destroy(&ad.routes);
+    smap_destroy(&ad.bound_ports);
+    smap_destroy(&db.external_ids);
 }
 
 static void
@@ -1139,6 +1230,8 @@ test_ovn_netlink(int argc, char *argv[])
          test_neighbor_table_notify, OVS_RO},
         {"neighbor-exchange-retry", NULL, 0, 0,
          test_neighbor_exchange_retry, OVS_RO},
+        {"route-exchange-retry", NULL, 0, 0,
+         test_route_exchange_retry, OVS_RO},
         {"host-if-monitor", NULL, 2, 3, test_host_if_monitor, OVS_RO},
         {"route-sync", NULL, 1, INT_MAX, test_route_sync, OVS_RO},
         {"route-sync-nhids", NULL, 1, 1, test_route_sync_nhids, OVS_RO},

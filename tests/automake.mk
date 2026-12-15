@@ -320,6 +320,8 @@ tests_ovstest_SOURCES += \
 	controller/neighbor.h \
 	controller/ovn-netlink-notifier.c \
 	controller/ovn-netlink-notifier.h \
+	controller/route-exchange.c \
+	controller/route-exchange.h \
 	controller/route-exchange-netlink.c \
 	controller/route-exchange-netlink.h \
 	tests/test-ovn-netlink.c

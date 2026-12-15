@@ -68,7 +68,8 @@ route_exchange_destroy(void)
 {
 }
 
-int route_exchange_status_run(void)
+bool
+route_exchange_retry_due(void)
 {
-    return 0;
+    return false;
 }
