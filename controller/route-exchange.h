@@ -125,6 +125,6 @@ enum route_exchange_handled route_exchange_handle_nexthop_changes(
 void route_exchange_cleanup_vrfs(void);
 void route_exchange_destroy(void);
 
-int route_exchange_status_run(void);
+bool route_exchange_retry_due(void);
 
 #endif /* ROUTE_EXCHANGE_H */
