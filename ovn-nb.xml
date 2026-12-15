@@ -3781,6 +3781,47 @@ or
         </p>
 
         <p>
+          If <code>connected-peer</code> is in the list then northd creates
+          entries in <ref table="Advertised_Route" db="OVN_Southbound"/>
+          table for the networks of neighboring routers that opt in with
+          <ref column="options" key="dynamic-routing-export-to-peers"
+          table="Logical_Router_Port"/>.  Neighboring routers are those that
+          are either directly connected, via Logical Router Port, or those
+          that are connected via shared Logical Switch.  The neighbor's port
+          does not need to be a distributed gateway port.  Northd also
+          installs a route for each such network on this router, with the
+          neighbor's address on the shared network as nexthop, so that this
+          router can forward traffic to it.  The <code>tracked_port</code> of
+          the advertised route is the neighbor's port on the shared network.
+        </p>
+
+        <p>
+          Only the networks of the neighbor's own ports are exported.  Routes
+          that the neighbor learns or has configured are not, so networks are
+          never propagated more than one hop.  Northd never advertises the
+          shared network itself this way.
+        </p>
+
+        <p>
+          If more than one neighbor router exports the same prefix, through
+          any of this router's ports, northd advertises none of them and logs
+          a warning, as they are unrelated networks that overlap.  A neighbor
+          that is reachable over more than one port of this router is not a
+          conflict: northd advertises its networks on each of those ports,
+          and the routes it installs form an ECMP group towards that
+          neighbor.
+        </p>
+
+        <p>
+          Unlike <code>connected</code>, which covers only the networks of
+          this router's own ports, <code>connected-peer</code> covers the
+          networks one hop away.  A typical use is a "tier-0" router on a
+          transit switch that advertises the subnets of the "tier-1" routers
+          attached to the same switch, without dynamic routing on the
+          "tier-1" routers.
+        </p>
+
+        <p>
           This value can be overwritten on a per LRP basis using
           <ref column="options" key="dynamic-routing-redistribute"
                table="Logical_Router_Port"/> on the Logical_Router_Port.
@@ -5055,6 +5096,51 @@ or
           Logical_Router will be used.
         </p>
 
+      </column>
+
+      <column name="options" key="dynamic-routing-export-to-peers"
+              type='{"type": "string"}'>
+        <p>
+          Selects the networks of this Logical_Router_Port that neighboring
+          routers with <code>connected-peer</code> in <ref column="options"
+          key="dynamic-routing-redistribute" table="Logical_Router"/>
+          advertise and install routes for.  The value is a list of elements
+          separated by commas or spaces, and each element is one of:
+        </p>
+
+        <ul>
+          <li>
+            <code>true</code>: all networks of the port.
+          </li>
+          <li>
+            <code>ipv4</code> or <code>ipv6</code>: all networks of the port
+            of that address family.
+          </li>
+          <li>
+            A network of the port in CIDR notation, e.g.
+            <code>2001:db8:a::/64</code>: only that network.  The network
+            must be one of the port's <ref column="networks"/>; host bits
+            are ignored, so <code>2001:db8:a::1/64</code> also selects it.
+          </li>
+          <li>
+            <code>false</code>: no networks.
+          </li>
+        </ul>
+
+        <p>
+          Keywords and networks can be combined, e.g.
+          <code>ipv4,2001:db8:a::/64</code>.  Northd logs and ignores
+          elements that are neither a keyword nor a network of the port.  A
+          list of networks lets the CMS export only some networks of a port,
+          e.g. the IPv6 global unicast network of a VPC router but not its
+          unique local network.  IPv6 link-local networks are never exported.
+          This router does not need dynamic routing enabled for the export to
+          work.
+        </p>
+
+        <p>
+          Default: <code>false</code>.
+        </p>
       </column>
 
       <column name="options" key="dynamic-routing-advertise">

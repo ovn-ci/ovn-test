@@ -26743,3 +26743,450 @@ AT_CHECK([ovn-sbctl lflow-list lr | grep "lr_in_policy[[^_]]" | ovn_strip_lflows
 OVN_CLEANUP_NORTHD
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - connected-peer redistribute via shared LS])
+AT_KEYWORDS([dynamic-routing connected-peer])
+ovn_start
+
+# "tier-0" lr0 sits on transit switch "tr" with two "tier-1" routers.
+# lr0-tr sets redistribute=connected-peer; tier-1 subnet ports opt in with
+# dynamic-routing-export-to-peers.  lr0 must advertise the opted-in
+# networks with the tier-1 transit port as tracked_port, install forwarding
+# routes via the tier-1 transit address, and never advertise the transit
+# network itself or networks that did not opt in.
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 \
+    options:dynamic-routing=true       \
+    options:chassis=hv1
+check ovn-nbctl lrp-add lr0 lr0-tr 00:00:00:00:00:01 100.66.0.1/16 fd00:66::1/64
+check ovn-nbctl lrp-set-options lr0-tr dynamic-routing-redistribute=connected-peer
+check ovn-nbctl ls-add tr
+check ovn-nbctl lsp-add-router-port tr tr-lr0 lr0-tr
+
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-tr 00:00:00:00:01:01 100.66.1.1/16 fd00:66::1:1/64
+check ovn-nbctl lrp-set-gateway-chassis lr1-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr1 lr1-tr
+check ovn-nbctl lrp-add lr1 lr1-sub 00:00:00:00:01:02 10.0.0.1/24 fd10:1::1/64
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=ipv6
+# Not opted in: an "inter-AZ" port of the tier-1 router.
+check ovn-nbctl lrp-add lr1 lr1-evpn 00:00:00:00:01:03 198.19.0.1/16
+
+check ovn-nbctl lr-add lr2
+check ovn-nbctl lrp-add lr2 lr2-tr 00:00:00:00:02:01 100.66.1.2/16 fd00:66::1:2/64
+check ovn-nbctl lrp-set-gateway-chassis lr2-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr2 lr2-tr
+check ovn-nbctl lrp-add lr2 lr2-sub 00:00:00:00:02:02 10.0.0.1/24 fd10:2::1/64
+check ovn-nbctl lrp-set-options lr2-sub dynamic-routing-export-to-peers=ipv6
+check ovn-nbctl --wait=sb sync
+
+datapath_lr0=$(fetch_column Datapath_Binding _uuid external_ids:name=lr0)
+pb_lr0_tr=$(fetch_column Port_Binding _uuid logical_port=lr0-tr)
+pb_lr1_tr=$(fetch_column Port_Binding _uuid logical_port=lr1-tr)
+pb_lr2_tr=$(fetch_column Port_Binding _uuid logical_port=lr2-tr)
+
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 \
+    ip_prefix="fd10\:1\:\:/64"       \
+    datapath=$datapath_lr0          \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr1_tr
+check_row_count Advertised_Route 1 \
+    ip_prefix="fd10\:2\:\:/64"       \
+    datapath=$datapath_lr0          \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr2_tr
+
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep 'fd10:' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == fd10:1::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:1; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == fd10:2::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:2; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+])
+
+# Exporting both families makes 10.0.0.0/24 a conflict: both tier-1 routers
+# export it, so it is not advertised and no forwarding route is installed.
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=true
+check ovn-nbctl lrp-set-options lr2-sub dynamic-routing-export-to-peers=true
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 0 ip_prefix="10.0.0.0/24"
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep -c '10.0.0.0/24'], [1], [0
+])
+AT_CHECK([grep -q 'Not advertising 10.0.0.0/24 on lr0: exported by more than one peer' northd/ovn-northd.log])
+
+# Resolving the conflict advertises the prefix via the remaining peer.
+check ovn-nbctl lrp-set-options lr2-sub dynamic-routing-export-to-peers=ipv6
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 3
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.0.0.0/24"         \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr1_tr
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep '10.0.0.0/24' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=1839 , match=(ip4.dst == 10.0.0.0/24), action=(ip.ttl--; reg8[[0..15]] = 0; reg0 = 100.66.1.1; reg5 = 100.66.0.1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 1; next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# The transit network and non-opted-in networks are never advertised.
+check_row_count Advertised_Route 0 ip_prefix="100.66.0.0/16"
+check_row_count Advertised_Route 0 ip_prefix="fd00\:66\:\:/64"
+check_row_count Advertised_Route 0 ip_prefix="198.19.0.0/16"
+
+# A static route on lr0 for the same prefix takes precedence.
+check ovn-nbctl lr-route-add lr0 fd10:2::/64 fd00:66::1:9
+check ovn-nbctl --wait=sb sync
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep 'fd10:2::/64' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == fd10:2::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:2; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+  table=??(lr_in_ip_routing   ), priority=2320 , match=(reg7 == 0 && ip6.dst == fd10:2::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:9; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+])
+check ovn-nbctl lr-route-del lr0 fd10:2::/64
+
+# Opting out withdraws the route.
+check ovn-nbctl remove Logical_Router_Port lr1-sub options dynamic-routing-export-to-peers
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 ip_prefix="fd10\:2\:\:/64"
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep -c 'fd10:1::/64'], [1], [0
+])
+
+# Disabling connected-peer on lr0 withdraws everything.
+check ovn-nbctl lrp-set-options lr0-tr dynamic-routing-redistribute=nat
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 0
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep -c 'fd10:'], [1], [0
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - connected-peer conflict across transit switches])
+AT_KEYWORDS([dynamic-routing connected-peer])
+ovn_start
+
+# lr0 has a connected-peer port on each of two transit switches: lr0-tr on
+# "tr" (peer lr3) and lr0-tr2 on "tr2" (peer lr2).  When lr3 and lr2 export
+# the same prefix, lr0 must advertise none of them, even though the two
+# peers are behind different lr0 ports.  The same neighbor reachable over
+# both transit switches is not a conflict: it is advertised on both ports
+# and the forwarding routes form an ECMP group towards that neighbor.
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 \
+    options:dynamic-routing=true       \
+    options:chassis=hv1
+check ovn-nbctl lrp-add lr0 lr0-tr 00:00:00:00:00:01 100.66.0.1/16
+check ovn-nbctl lrp-set-options lr0-tr dynamic-routing-redistribute=connected-peer
+check ovn-nbctl ls-add tr
+check ovn-nbctl lsp-add-router-port tr tr-lr0 lr0-tr
+check ovn-nbctl lrp-add lr0 lr0-tr2 00:00:00:00:00:02 100.67.0.1/16
+check ovn-nbctl lrp-set-options lr0-tr2 dynamic-routing-redistribute=connected-peer
+check ovn-nbctl ls-add tr2
+check ovn-nbctl lsp-add-router-port tr2 tr2-lr0 lr0-tr2
+
+check ovn-nbctl lr-add lr3
+check ovn-nbctl lrp-add lr3 lr3-tr 00:00:00:00:03:01 100.66.1.3/16
+check ovn-nbctl lrp-set-gateway-chassis lr3-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr3 lr3-tr
+check ovn-nbctl lrp-add lr3 lr3-sub 00:00:00:00:03:02 10.9.0.1/24
+check ovn-nbctl lrp-set-options lr3-sub dynamic-routing-export-to-peers=ipv4
+
+check ovn-nbctl lr-add lr2
+check ovn-nbctl lrp-add lr2 lr2-tr 00:00:00:00:02:01 100.67.1.2/16
+check ovn-nbctl lrp-set-gateway-chassis lr2-tr hv1
+check ovn-nbctl lsp-add-router-port tr2 tr2-lr2 lr2-tr
+check ovn-nbctl lrp-add lr2 lr2-sub 00:00:00:00:02:02 10.9.0.1/24
+check ovn-nbctl lrp-set-options lr2-sub dynamic-routing-export-to-peers=ipv4
+check ovn-nbctl --wait=sb sync
+
+pb_lr0_tr=$(fetch_column Port_Binding _uuid logical_port=lr0-tr)
+pb_lr0_tr2=$(fetch_column Port_Binding _uuid logical_port=lr0-tr2)
+pb_lr3_tr=$(fetch_column Port_Binding _uuid logical_port=lr3-tr)
+pb_lr2_tr=$(fetch_column Port_Binding _uuid logical_port=lr2-tr)
+
+# Two different neighbors export 10.9.0.0/24: nothing is advertised and no
+# forwarding route is installed.
+check_row_count Advertised_Route 0 ip_prefix="10.9.0.0/24"
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep -c '10.9.0.0/24'], [1], [0
+])
+AT_CHECK([grep -q 'Not advertising 10.9.0.0/24 on lr0: exported by more than one peer' northd/ovn-northd.log])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Resolving the conflict advertises the prefix via the remaining peer.
+check ovn-nbctl remove Logical_Router_Port lr2-sub options dynamic-routing-export-to-peers
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.9.0.0/24"         \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr3_tr
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep '10.9.0.0/24' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=1839 , match=(ip4.dst == 10.9.0.0/24), action=(ip.ttl--; reg8[[0..15]] = 0; reg0 = 100.66.1.3; reg5 = 100.66.0.1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 1; next;)
+])
+
+# The same neighbor on both transit switches is not a conflict.
+check ovn-nbctl lrp-add lr3 lr3-tr2 00:00:00:00:03:03 100.67.1.3/16
+check ovn-nbctl lrp-set-gateway-chassis lr3-tr2 hv1
+check ovn-nbctl lsp-add-router-port tr2 tr2-lr3 lr3-tr2
+check ovn-nbctl --wait=sb sync
+pb_lr3_tr2=$(fetch_column Port_Binding _uuid logical_port=lr3-tr2)
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.9.0.0/24"         \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr3_tr
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.9.0.0/24"         \
+    logical_port=$pb_lr0_tr2        \
+    tracked_port=$pb_lr3_tr2
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep '10.9.0.0/24' | grep -c '= select'], [0], [1
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# A different neighbor exporting it again is a conflict on both ports.
+check ovn-nbctl lrp-set-options lr2-sub dynamic-routing-export-to-peers=ipv4
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 0 ip_prefix="10.9.0.0/24"
+AT_CHECK([ovn-sbctl lflow-list lr0 | grep 'lr_in_ip_routing ' | grep -c '10.9.0.0/24'], [1], [0
+])
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - connected-peer IPv4 network via IPv6-only transit])
+AT_KEYWORDS([dynamic-routing connected-peer])
+ovn_start
+
+# The transit switch "tr" is IPv6-only.  The IPv4 network that lr1 exports
+# must be advertised by lr0 and reachable through a forwarding route with
+# lr1's IPv6 transit address as nexthop.
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 \
+    options:dynamic-routing=true       \
+    options:chassis=hv1
+check ovn-nbctl lrp-add lr0 lr0-tr 00:00:00:00:00:01 fd00:66::1/64
+check ovn-nbctl lrp-set-options lr0-tr dynamic-routing-redistribute=connected-peer
+check ovn-nbctl ls-add tr
+check ovn-nbctl lsp-add-router-port tr tr-lr0 lr0-tr
+
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-tr 00:00:00:00:01:01 fd00:66::1:1/64
+check ovn-nbctl lrp-set-gateway-chassis lr1-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr1 lr1-tr
+check ovn-nbctl lrp-add lr1 lr1-sub 00:00:00:00:01:02 10.9.0.1/24 fd10:9::1/64
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=true
+check ovn-nbctl --wait=sb sync
+
+pb_lr0_tr=$(fetch_column Port_Binding _uuid logical_port=lr0-tr)
+pb_lr1_tr=$(fetch_column Port_Binding _uuid logical_port=lr1-tr)
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 \
+    ip_prefix="10.9.0.0/24"         \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr1_tr
+check_row_count Advertised_Route 1 \
+    ip_prefix="fd10\:9\:\:/64"       \
+    logical_port=$pb_lr0_tr         \
+    tracked_port=$pb_lr1_tr
+
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep -E '10.9.0.0/24|fd10:9::/64' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=1839 , match=(ip4.dst == 10.9.0.0/24), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:1; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == fd10:9::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:1; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+])
+AT_CHECK([grep -c 'No IPv4 address on tracked port' northd/ovn-northd.log], [1], [0
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - connected-peer redistribute with nat and direct peer])
+AT_KEYWORDS([dynamic-routing connected-peer])
+ovn_start
+
+# connected-peer combined with nat on the same port, and a neighbor that is
+# directly peered (LRP to LRP) instead of attached through a switch.
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 \
+    options:dynamic-routing=true       \
+    options:chassis=hv1                \
+    options:dynamic-routing-redistribute=connected-peer,nat
+check ovn-nbctl lrp-add lr0 lr0-tr 00:00:00:00:00:01 100.66.0.1/16 fd00:66::1/64
+check ovn-nbctl ls-add tr
+check ovn-nbctl lsp-add-router-port tr tr-lr0 lr0-tr
+
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-tr 00:00:00:00:01:01 100.66.1.1/16 fd00:66::1:1/64
+check ovn-nbctl lrp-set-gateway-chassis lr1-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr1 lr1-tr
+check ovn-nbctl lrp-add lr1 lr1-sub 00:00:00:00:01:02 10.0.0.1/24 fd10:1::1/64
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=ipv6
+check ovn-nbctl lr-nat-add lr1 dnat_and_snat 203.0.113.10 10.0.0.10
+
+# Directly peered neighbor.
+check ovn-nbctl lrp-add lr0 lr0-p 00:00:00:00:00:02 169.254.0.1/30 fd00:99::1/64 peer=lr3-p
+check ovn-nbctl lr-add lr3
+check ovn-nbctl lrp-add lr3 lr3-p 00:00:00:00:03:01 169.254.0.2/30 fd00:99::2/64 peer=lr0-p
+check ovn-nbctl lrp-add lr3 lr3-sub 00:00:00:00:03:02 10.3.0.1/24 fd10:3::1/64
+check ovn-nbctl lrp-set-options lr3-sub dynamic-routing-export-to-peers=true
+check ovn-nbctl --wait=sb sync
+
+pb_lr0_tr=$(fetch_column Port_Binding _uuid logical_port=lr0-tr)
+pb_lr0_p=$(fetch_column Port_Binding _uuid logical_port=lr0-p)
+pb_lr1_tr=$(fetch_column Port_Binding _uuid logical_port=lr1-tr)
+pb_lr3_p=$(fetch_column Port_Binding _uuid logical_port=lr3-p)
+
+check_row_count Advertised_Route 1 ip_prefix="203.0.113.10" \
+    logical_port=$pb_lr0_tr tracked_port=$pb_lr1_tr
+check_row_count Advertised_Route 1 ip_prefix="fd10\:1\:\:/64" \
+    logical_port=$pb_lr0_tr tracked_port=$pb_lr1_tr
+check_row_count Advertised_Route 1 ip_prefix="10.3.0.0/24" \
+    logical_port=$pb_lr0_p tracked_port=$pb_lr3_p
+check_row_count Advertised_Route 1 ip_prefix="fd10\:3\:\:/64" \
+    logical_port=$pb_lr0_p tracked_port=$pb_lr3_p
+check_row_count Advertised_Route 0 ip_prefix="10.0.0.0/24"
+
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep -E '10.3.0.0/24|fd10:3::/64' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=1839 , match=(ip4.dst == 10.3.0.0/24), action=(ip.ttl--; reg8[[0..15]] = 0; reg0 = 169.254.0.2; reg5 = 169.254.0.1; eth.src = 00:00:00:00:00:02; outport = "lr0-p"; flags.loopback = 1; reg9[[9]] = 1; next;)
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == fd10:3::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:99::2; xxreg1 = fd00:99::1; eth.src = 00:00:00:00:00:02; outport = "lr0-p"; flags.loopback = 1; reg9[[9]] = 0; next;)
+])
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD_NO_HV([
+AT_SETUP([dynamic-routing - connected-peer export of selected networks])
+AT_KEYWORDS([dynamic-routing connected-peer])
+ovn_start
+
+# lr1-sub has an IPv4 network, an IPv6 global unicast network and an IPv6
+# unique local network.  dynamic-routing-export-to-peers selects which of
+# them lr0 advertises, by address family, by network, or both.
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl set Logical_Router lr0 \
+    options:dynamic-routing=true       \
+    options:chassis=hv1                \
+    options:dynamic-routing-redistribute=connected-peer
+check ovn-nbctl lrp-add lr0 lr0-tr 00:00:00:00:00:01 \
+    100.66.0.1/16 fd00:66::1/64
+check ovn-nbctl ls-add tr
+check ovn-nbctl lsp-add-router-port tr tr-lr0 lr0-tr
+
+check ovn-nbctl lr-add lr1
+check ovn-nbctl lrp-add lr1 lr1-tr 00:00:00:00:01:01 \
+    100.66.1.1/16 fd00:66::1:1/64
+check ovn-nbctl lrp-set-gateway-chassis lr1-tr hv1
+check ovn-nbctl lsp-add-router-port tr tr-lr1 lr1-tr
+check ovn-nbctl lrp-add lr1 lr1-sub 00:00:00:00:01:02 \
+    10.1.0.1/24 2001:db8:1::1/64 fd10:1::1/64
+check ovn-nbctl --wait=sb sync
+
+pb_lr0_tr=$(fetch_column Port_Binding _uuid logical_port=lr0-tr)
+pb_lr1_tr=$(fetch_column Port_Binding _uuid logical_port=lr1-tr)
+
+# Not set: nothing is exported.
+check_row_count Advertised_Route 0
+
+# Only the global unicast network.
+check ovn-nbctl lrp-set-options lr1-sub \
+    dynamic-routing-export-to-peers=2001:db8:1::/64
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 ip_prefix="2001\:db8\:1\:\:/64" \
+    logical_port=$pb_lr0_tr tracked_port=$pb_lr1_tr
+ovn-sbctl lflow-list lr0 > lr0_flows
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep -c 'fd10:1::/64'], [1], [0
+])
+AT_CHECK([grep 'lr_in_ip_routing ' lr0_flows | grep '2001:db8:1::/64' | ovn_strip_lflows], [0], [dnl
+  table=??(lr_in_ip_routing   ), priority=2319 , match=(ip6.dst == 2001:db8:1::/64), action=(ip.ttl--; reg8[[0..15]] = 0; xxreg0 = fd00:66::1:1; xxreg1 = fd00:66::1; eth.src = 00:00:00:00:00:01; outport = "lr0-tr"; flags.loopback = 1; reg9[[9]] = 0; next;)
+])
+
+# Host bits are ignored, so the address as written in "networks" works too.
+check ovn-nbctl lrp-set-options lr1-sub \
+    dynamic-routing-export-to-peers=2001:db8:1::1/64
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 ip_prefix="2001\:db8\:1\:\:/64"
+
+# A list of networks.
+check ovn-nbctl lrp-set-options lr1-sub \
+    dynamic-routing-export-to-peers=2001:db8:1::/64,10.1.0.0/24
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 ip_prefix="10.1.0.0/24" \
+    logical_port=$pb_lr0_tr tracked_port=$pb_lr1_tr
+check_row_count Advertised_Route 0 ip_prefix="fd10\:1\:\:/64"
+
+# Elements can also be separated by spaces, or by a comma and a space.
+for sep in ' ' ', '; do
+    check ovn-nbctl set Logical_Router_Port lr1-sub \
+        options:dynamic-routing-export-to-peers="\"2001:db8:1::/64${sep}10.1.0.0/24\""
+    check ovn-nbctl --wait=sb sync
+    check_row_count Advertised_Route 2
+    check_row_count Advertised_Route 1 ip_prefix="2001\:db8\:1\:\:/64"
+    check_row_count Advertised_Route 1 ip_prefix="10.1.0.0/24"
+done
+
+# A keyword combined with a network.
+check ovn-nbctl lrp-set-options lr1-sub \
+    dynamic-routing-export-to-peers=ipv4,fd10:1::/64
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 ip_prefix="10.1.0.0/24"
+check_row_count Advertised_Route 1 ip_prefix="fd10\:1\:\:/64"
+check_row_count Advertised_Route 0 ip_prefix="2001\:db8\:1\:\:/64"
+
+# The ipv6 keyword selects both IPv6 networks.
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=ipv6
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 2
+check_row_count Advertised_Route 1 ip_prefix="2001\:db8\:1\:\:/64"
+check_row_count Advertised_Route 1 ip_prefix="fd10\:1\:\:/64"
+
+CHECK_NO_CHANGE_AFTER_RECOMPUTE
+
+# Networks that are not on the port, other prefix lengths, plain addresses
+# and unknown keywords are ignored and logged (the warning is rate limited,
+# so only the first one is checked); valid elements still apply.
+check ovn-nbctl lrp-set-options lr1-sub \
+    dynamic-routing-export-to-peers=2001:db8:99::/64,2001:db8:1::/48,fd10:1::1,foo,10.1.0.0/24
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 1
+check_row_count Advertised_Route 1 ip_prefix="10.1.0.0/24"
+AT_CHECK([grep -q "Ignoring '2001:db8:99::/64' in dynamic-routing-export-to-peers on lr1-sub" northd/ovn-northd.log])
+
+# IPv6 link-local networks are never exported, even when listed.
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=fe80::/64
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 0
+
+# false exports nothing.
+check ovn-nbctl lrp-set-options lr1-sub dynamic-routing-export-to-peers=false
+check ovn-nbctl --wait=sb sync
+check_row_count Advertised_Route 0
+
+OVN_CLEANUP_NORTHD
+AT_CLEANUP
+])
