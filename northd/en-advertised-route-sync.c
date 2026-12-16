@@ -249,8 +249,13 @@ dynamic_routes_track_od(struct dynamic_routes_data *data,
 
 /* Install a parsed_route on advertising_od that forwards ip_address (a
  * LB VIP or NAT external IP) through advertising_op toward tracked_port,
- * where tracked_port must be a peer LRP on the shared LS so that its
- * first matching-family network address is a valid nexthop.
+ * where tracked_port must be a peer LRP on the shared LS so that one of its
+ * network addresses is a valid nexthop.
+ *
+ * The nexthop is the peer LRP's first address of the prefix's family.  If
+ * the peer has no IPv4 address, e.g. on an IPv6-only shared network, an
+ * IPv4 prefix uses its first IPv6 address instead: a global address if it
+ * has one, otherwise its link-local address, which every LRP has.
  *
  * Used by the connected-neighbour redistribution paths
  * (build_{lb,nat}_connected_routes) so the advertising LR can
@@ -263,7 +268,7 @@ dynamic_routes_track_od(struct dynamic_routes_data *data,
  *   - tracked_port is not an LRP (defensive because callers should not
  *     pass a non-LRP), or
  *   - the prefix string fails to parse, or
- *   - the peer LRP carries no address of the prefix's IP family.
+ *   - the peer LRP carries no usable address.
  *
  * When advertising_op is unnumbered for the nexthop's family, lrp_addr_s
  * is NULL. */
@@ -296,18 +301,20 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
     bool is_v6 = !IN6_IS_ADDR_V4MAPPED(&prefix);
     unsigned int plen = is_v6 ? 128 : 32;
 
-    /* Choose the nexthop from the peer LRP's first matching-family address. */
+    /* Choose the nexthop.  The link-local address is always the last IPv6
+     * address of an LRP, so ipv6_addrs[0] is a global address if the peer
+     * has one. */
     const char *nexthop_s = NULL;
     if (!is_v6 && tracked_port->lrp_networks.n_ipv4_addrs) {
         nexthop_s = tracked_port->lrp_networks.ipv4_addrs[0].addr_s;
-    } else if (is_v6 && tracked_port->lrp_networks.n_ipv6_addrs) {
+    } else if (tracked_port->lrp_networks.n_ipv6_addrs) {
         nexthop_s = tracked_port->lrp_networks.ipv6_addrs[0].addr_s;
     }
     if (!nexthop_s) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "No %s address on tracked port %s for %s "
                      "redistribute forwarding route (prefix %s)",
-                     is_v6 ? "IPv6" : "IPv4",
+                     is_v6 ? "IPv6" : "IPv4 or IPv6",
                      tracked_port->key,
                      source == ROUTE_SOURCE_LB ? "LB" : "NAT",
                      ip_address);
