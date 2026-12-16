@@ -468,6 +468,11 @@ AT_CHECK([ovstest test-ovn-netlink host-if-monitor lo-test \
 ])
 AT_CLEANUP
 
+AT_SETUP([sync netlink routes - retry failed operations])
+AT_KEYWORDS([netlink-routes netlink-retry])
+check ovstest test-ovn-netlink route-exchange-retry
+AT_CLEANUP
+
 AT_SETUP([sync netlink routes - Blackhole])
 AT_KEYWORDS([netlink-routes])
 

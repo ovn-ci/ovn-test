@@ -25,6 +25,7 @@
 #include "openvswitch/poll-loop.h"
 #include "openvswitch/vlog.h"
 #include "openvswitch/list.h"
+#include "timeval.h"
 
 #include "lib/ovn-sb-idl.h"
 
@@ -365,23 +366,11 @@ sb_sync_learned_routes(const struct vector *learned_routes,
     hmap_destroy(&sync_routes);
 }
 
-/* Last route_exchange netlink operation. */
-static int route_exchange_nl_status;
-
-#define CLEAR_ROUTE_EXCHANGE_NL_STATUS() \
-    do {                                 \
-        route_exchange_nl_status = 0;    \
-    } while (0)
-
-#define SET_ROUTE_EXCHANGE_NL_STATUS(error)     \
-    do {                                        \
-        if (!route_exchange_nl_status) {        \
-            route_exchange_nl_status = (error); \
-            if (error) {                        \
-                poll_immediate_wake();          \
-            }                                   \
-        }                                       \
-    } while (0)
+/* Retry failed Netlink operations at most once per second in the absence
+ * of other engine inputs.  An error that persists (e.g. EEXIST because a
+ * route with the same key but another protocol is already in the table)
+ * must not turn into a busy loop. */
+static long long int route_exchange_retry_at;
 
 struct advertised_routes_entry {
     struct hmap_node node;
@@ -635,9 +624,9 @@ route_exchange_run(struct route_exchange_state *state,
     struct hmap old_maintained_route_table =
         HMAP_INITIALIZER(&old_maintained_route_table);
     hmap_swap(&_maintained_route_tables, &old_maintained_route_table);
+    bool retry = false;
     int error;
 
-    CLEAR_ROUTE_EXCHANGE_NL_STATUS();
     const struct advertise_datapath_entry *ad;
     HMAP_FOR_EACH (ad, node, r_ctx_in->announce_routes) {
         uint32_t table_id = route_get_table_id(ad->db);
@@ -657,7 +646,7 @@ route_exchange_run(struct route_exchange_state *state,
                                  UUID_FMT": %s.", ad->vrf_name,
                                  UUID_ARGS(&ad->db->header_.uuid),
                                  ovs_strerror(error));
-                    SET_ROUTE_EXCHANGE_NL_STATUS(error);
+                    retry = true;
                     continue;
                 }
             }
@@ -684,7 +673,9 @@ route_exchange_run(struct route_exchange_state *state,
 
         error = re_nl_sync_routes(arte->table_id, &route_tables,
                                   &rt->learned_routes);
-        SET_ROUTE_EXCHANGE_NL_STATUS(error);
+        if (error) {
+            retry = true;
+        }
         vector_destroy(&route_tables);
 
         route_table_resolve_and_sync(rt, &arte->datapaths, r_ctx_in,
@@ -708,7 +699,7 @@ route_exchange_run(struct route_exchange_state *state,
             if (error) {
                 /* If netlink transaction fails, we will retry next time. */
                 maintained_route_table_add(mrt->table_id);
-                SET_ROUTE_EXCHANGE_NL_STATUS(error);
+                retry = true;
             }
         }
         free(mrt);
@@ -723,13 +714,18 @@ route_exchange_run(struct route_exchange_state *state,
             if (error && error != ENODEV) {
                 /* If netlink transaction fails, we will retry next time. */
                 sset_add(&_maintained_vrfs, vrf_name);
-                SET_ROUTE_EXCHANGE_NL_STATUS(error);
+                retry = true;
             }
         }
         sset_delete(&old_maintained_vrfs, SSET_NODE_FROM_NAME(vrf_name));
     }
     sset_destroy(&old_maintained_vrfs);
     advertised_routes_destroy(&advertised_routes);
+
+    route_exchange_retry_at = retry ? time_msec() + 1000 : 0;
+    if (retry) {
+        poll_timer_wait_until(route_exchange_retry_at);
+    }
 }
 
 void
@@ -763,8 +759,15 @@ route_exchange_destroy(void)
     hmap_destroy(&_maintained_route_tables);
 }
 
-int
-route_exchange_status_run(void)
+bool
+route_exchange_retry_due(void)
 {
-    return route_exchange_nl_status;
+    if (!route_exchange_retry_at) {
+        return false;
+    }
+    if (time_msec() >= route_exchange_retry_at) {
+        return true;
+    }
+    poll_timer_wait_until(route_exchange_retry_at);
+    return false;
 }
