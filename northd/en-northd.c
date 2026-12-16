@@ -337,6 +337,13 @@ static_route_lookup_parsed(struct routes_data *routes_data,
         pr = parsed_route_lookup_by_source(
             ROUTE_SOURCE_IC_DYNAMIC, &sr->header_, routes);
     }
+    if (!pr) {
+        /* A static route row with options:origin=connected, as ovn-ic
+         * writes the connected routes it learns, is parsed as a
+         * ROUTE_SOURCE_CONNECTED route (see parsed_routes_add_static()). */
+        pr = parsed_route_lookup_by_source(
+            ROUTE_SOURCE_CONNECTED, &sr->header_, routes);
+    }
     return pr;
 }
 
