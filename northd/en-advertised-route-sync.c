@@ -21,10 +21,13 @@
 #include "en-advertised-route-sync.h"
 #include "en-lr-nat.h"
 #include "en-lr-stateful.h"
+#include "hash.h"
 #include "lb.h"
 #include "openvswitch/hmap.h"
+#include "openvswitch/shash.h"
 #include "openvswitch/vlog.h"
 #include "ovn-util.h"
+#include "sset.h"
 #include "util.h"
 
 VLOG_DEFINE_THIS_MODULE(en_advertised_route_sync);
@@ -247,8 +250,29 @@ dynamic_routes_track_od(struct dynamic_routes_data *data,
     uuidset_insert(od->nbr ? &data->nb_lr : &data->nb_ls, &od->key);
 }
 
+static const char *
+redistribute_source_name(enum route_source source)
+{
+    switch (source) {
+    case ROUTE_SOURCE_LB:
+        return "LB";
+    case ROUTE_SOURCE_NAT:
+        return "NAT";
+    case ROUTE_SOURCE_CONNECTED_PEER:
+        return "connected-peer";
+    case ROUTE_SOURCE_CONNECTED:
+    case ROUTE_SOURCE_STATIC:
+    case ROUTE_SOURCE_LEARNED:
+    case ROUTE_SOURCE_CONNECTED_AS_HOST:
+    case ROUTE_SOURCE_IC_DYNAMIC:
+    default:
+        return "unknown";
+    }
+}
+
 /* Install a parsed_route on advertising_od that forwards ip_address (a
- * LB VIP or NAT external IP) through advertising_op toward tracked_port,
+ * LB VIP, a NAT external IP, or a neighbor's network in CIDR notation for
+ * connected-peer) through advertising_op toward tracked_port,
  * where tracked_port must be a peer LRP on the shared LS so that one of its
  * network addresses is a valid nexthop.
  *
@@ -264,15 +288,18 @@ dynamic_routes_track_od(struct dynamic_routes_data *data,
  * tracked_port, including for distributed NAT (whose backend LSP
  * is tracked separately in the Advertised_Route row).
  *
- * Silently no-ops when:
+ * Returns true if the forwarding route is installed (or already was), and
+ * false without installing anything when:
  *   - tracked_port is not an LRP (defensive because callers should not
  *     pass a non-LRP), or
  *   - the prefix string fails to parse, or
+ *   - the prefix is in CIDR notation and source is not
+ *     ROUTE_SOURCE_CONNECTED_PEER (defensive), or
  *   - the peer LRP carries no usable address.
  *
  * When advertising_op is unnumbered for the nexthop's family, lrp_addr_s
  * is NULL. */
-static void
+static bool
 add_redistribute_parsed_route(struct hmap *parsed_routes_out,
                               const struct ovn_datapath *advertising_od,
                               const struct ovn_port *advertising_op,
@@ -283,23 +310,27 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
 {
     if (!tracked_port || !tracked_port->nbrp) {
         /* Defensive: callers must pass an LRP. */
-        return;
+        return false;
     }
 
-    /* Parse the prefix (the VIP/FIP). */
+    /* Parse the prefix (the VIP/FIP, or a neighbor network). */
     struct in6_addr prefix;
-    if (!ip46_parse(ip_address, &prefix)) {
+    unsigned int plen;
+    if (!ip46_parse_cidr(ip_address, &prefix, &plen)) {
         static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
         VLOG_WARN_RL(&rl, "Failed to parse IP address '%s' for %s "
                      "redistribute forwarding route on datapath %s",
-                     ip_address,
-                     source == ROUTE_SOURCE_LB ? "LB" : "NAT",
+                     ip_address, redistribute_source_name(source),
                      advertising_od->nbr ? advertising_od->nbr->name
                                          : "<unknown>");
-        return;
+        return false;
     }
     bool is_v6 = !IN6_IS_ADDR_V4MAPPED(&prefix);
-    unsigned int plen = is_v6 ? 128 : 32;
+    if (source != ROUTE_SOURCE_CONNECTED_PEER
+        && plen != (is_v6 ? 128 : 32)) {
+        /* LB VIPs and NAT external IPs are host addresses. */
+        return false;
+    }
 
     /* Choose the nexthop.  The link-local address is always the last IPv6
      * address of an LRP, so ipv6_addrs[0] is a global address if the peer
@@ -316,9 +347,9 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
                      "redistribute forwarding route (prefix %s)",
                      is_v6 ? "IPv6" : "IPv4 or IPv6",
                      tracked_port->key,
-                     source == ROUTE_SOURCE_LB ? "LB" : "NAT",
+                     redistribute_source_name(source),
                      ip_address);
-        return;
+        return false;
     }
 
     /* If advertising_op has an address in the nexthop's family, use it as
@@ -330,7 +361,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
     struct in6_addr *nexthop = xmalloc(sizeof *nexthop);
     if (!ip46_parse(nexthop_s, nexthop)) {
         free(nexthop);
-        return;
+        return false;
     }
 
     size_t n_routes = hmap_count(parsed_routes_out);
@@ -341,7 +372,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
 
     /* A duplicate route was already reconciled by an earlier call. */
     if (hmap_count(parsed_routes_out) == n_routes) {
-        return;
+        return true;
     }
 
     struct dynamic_routes_data *data = CONTAINER_OF(
@@ -351,7 +382,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
         &data->old_parsed_routes, hash, new_pr);
     if (!old_pr) {
         hmapx_add(&data->trk_data.trk_created_parsed_routes, new_pr);
-        return;
+        return true;
     }
 
     /* Keep the existing object so pointers held by group_ecmp_route remain
@@ -365,6 +396,7 @@ add_redistribute_parsed_route(struct hmap *parsed_routes_out,
     hmap_remove(parsed_routes_out, &new_pr->key_node);
     hmap_insert(parsed_routes_out, &old_pr->key_node, hash);
     parsed_route_free(new_pr);
+    return true;
 }
 
 /* This function adds a new route for each entry in lr_nat record
@@ -520,6 +552,412 @@ build_nat_connected_routes(
             dynamic_routes_track_od(data, rp->peer->od);
         }
     }
+}
+
+/* An IPv4 or IPv6 network, with the host bits cleared.  An IPv4 network is
+ * stored as an IPv4-mapped address with its IPv4 prefix length. */
+struct ip46_network {
+    struct in6_addr addr;
+    unsigned int plen;
+};
+
+static struct ip46_network
+ip46_network_from_ipv4(const struct ipv4_netaddr *a)
+{
+    return (struct ip46_network) {
+        .addr = in6_addr_mapped_ipv4(a->network),
+        .plen = a->plen,
+    };
+}
+
+static struct ip46_network
+ip46_network_from_ipv6(const struct ipv6_netaddr *a)
+{
+    return (struct ip46_network) {
+        .addr = a->network,
+        .plen = a->plen,
+    };
+}
+
+static bool
+ip46_network_equals(const struct ip46_network *a,
+                    const struct ip46_network *b)
+{
+    return a->plen == b->plen && ipv6_addr_equals(&a->addr, &b->addr);
+}
+
+static uint32_t
+ip46_network_hash(const struct ip46_network *net)
+{
+    return hash_bytes(&net->addr, sizeof net->addr, net->plen);
+}
+
+/* Parses 'str' as an IPv4 or IPv6 network into 'net', ignoring host bits.
+ * Returns false if 'str' is not a network. */
+static bool
+ip46_network_parse(const char *str, struct ip46_network *net)
+{
+    if (!ip46_parse_cidr(str, &net->addr, &net->plen)) {
+        return false;
+    }
+    if (IN6_IS_ADDR_V4MAPPED(&net->addr)) {
+        ovs_be32 ip4 = in6_addr_get_mapped_ipv4(&net->addr);
+        net->addr = in6_addr_mapped_ipv4(ip4 & be32_prefix_mask(net->plen));
+    } else {
+        struct in6_addr mask = ipv6_create_mask(net->plen);
+        net->addr = ipv6_addr_bitand(&net->addr, &mask);
+    }
+    return true;
+}
+
+/* Returns true if 'net' is one of the networks of 'op'. */
+static bool
+lrp_has_network(const struct ovn_port *op, const struct ip46_network *net)
+{
+    const struct lport_addresses *nets = &op->lrp_networks;
+    if (IN6_IS_ADDR_V4MAPPED(&net->addr)) {
+        for (size_t i = 0; i < nets->n_ipv4_addrs; i++) {
+            struct ip46_network n =
+                ip46_network_from_ipv4(&nets->ipv4_addrs[i]);
+            if (ip46_network_equals(&n, net)) {
+                return true;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < nets->n_ipv6_addrs; i++) {
+            struct ip46_network n =
+                ip46_network_from_ipv6(&nets->ipv6_addrs[i]);
+            if (ip46_network_equals(&n, net)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool
+networks_contain(const struct vector *networks,
+                 const struct ip46_network *net)
+{
+    const struct ip46_network *n;
+    VECTOR_FOR_EACH_PTR (networks, n) {
+        if (ip46_network_equals(n, net)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The networks that a neighbor LRP exports to connected-peer routers, as
+ * selected by its options:dynamic-routing-export-to-peers.  Each LRP is
+ * parsed once per run and kept in a cache, because it is looked at once
+ * for every connected-peer port that can reach it. */
+struct peer_exports {
+    struct hmap_node node;          /* In the cache, hashed by 'lrp'. */
+    const struct ovn_port *lrp;
+    struct vector networks;         /* Of struct ip46_network, unique. */
+};
+
+/* Parses the options:dynamic-routing-export-to-peers of 'lrp' into
+ * 'exports->networks'.  Values are separated by commas or spaces, and each
+ * one is a keyword or a network of 'lrp'.  Unknown keywords and prefixes
+ * that are not a network of 'lrp' are logged and ignored. */
+static void
+peer_exports_parse(struct peer_exports *exports)
+{
+    const struct ovn_port *lrp = exports->lrp;
+    const char *value = smap_get(&lrp->nbrp->options,
+                                 "dynamic-routing-export-to-peers");
+    if (!value) {
+        return;
+    }
+
+    bool all_ipv4 = false;
+    bool all_ipv6 = false;
+    struct vector listed = VECTOR_EMPTY_INITIALIZER(struct ip46_network);
+
+    char *save_ptr = NULL;
+    char *tokstr = xstrdup(value);
+    for (char *token = strtok_r(tokstr, ", ", &save_ptr);
+         token != NULL;
+         token = strtok_r(NULL, ", ", &save_ptr)) {
+        if (!strcmp(token, "false")) {
+            continue;
+        }
+        if (!strcmp(token, "true")) {
+            all_ipv4 = true;
+            all_ipv6 = true;
+            continue;
+        }
+        if (!strcmp(token, "ipv4")) {
+            all_ipv4 = true;
+            continue;
+        }
+        if (!strcmp(token, "ipv6")) {
+            all_ipv6 = true;
+            continue;
+        }
+
+        struct ip46_network net;
+        if (ip46_network_parse(token, &net) && lrp_has_network(lrp, &net)) {
+            vector_push(&listed, &net);
+            continue;
+        }
+
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+        VLOG_WARN_RL(&rl, "Ignoring '%s' in dynamic-routing-export-to-peers "
+                     "on %s: neither a keyword nor a network of the port",
+                     token, lrp->nbrp->name);
+    }
+    free(tokstr);
+
+    /* Several addresses of the port can be in the same network: keep each
+     * network once. */
+    const struct lport_addresses *nets = &lrp->lrp_networks;
+    for (size_t i = 0; i < nets->n_ipv4_addrs; i++) {
+        struct ip46_network net = ip46_network_from_ipv4(&nets->ipv4_addrs[i]);
+        if ((all_ipv4 || networks_contain(&listed, &net))
+            && !networks_contain(&exports->networks, &net)) {
+            vector_push(&exports->networks, &net);
+        }
+    }
+    for (size_t i = 0; i < nets->n_ipv6_addrs; i++) {
+        if (in6_is_lla(&nets->ipv6_addrs[i].network)) {
+            continue;
+        }
+        struct ip46_network net = ip46_network_from_ipv6(&nets->ipv6_addrs[i]);
+        if ((all_ipv6 || networks_contain(&listed, &net))
+            && !networks_contain(&exports->networks, &net)) {
+            vector_push(&exports->networks, &net);
+        }
+    }
+    vector_destroy(&listed);
+}
+
+static const struct peer_exports *
+peer_exports_get(struct hmap *cache, const struct ovn_port *lrp)
+{
+    uint32_t hash = hash_pointer(lrp, 0);
+    struct peer_exports *exports;
+    HMAP_FOR_EACH_WITH_HASH (exports, node, hash, cache) {
+        if (exports->lrp == lrp) {
+            return exports;
+        }
+    }
+
+    exports = xmalloc(sizeof *exports);
+    exports->lrp = lrp;
+    exports->networks = VECTOR_EMPTY_INITIALIZER(struct ip46_network);
+    peer_exports_parse(exports);
+    hmap_insert(cache, &exports->node, hash);
+    return exports;
+}
+
+static void
+peer_exports_cache_destroy(struct hmap *cache)
+{
+    struct peer_exports *exports;
+    HMAP_FOR_EACH_POP (exports, node, cache) {
+        vector_destroy(&exports->networks);
+        free(exports);
+    }
+    hmap_destroy(cache);
+}
+
+/* One path from a connected-peer port to a network offered by a neighbor
+ * router. */
+struct peer_network_path {
+    const struct ovn_port *advertising_op; /* Local connected-peer port. */
+    const struct ovn_port *nbr_lrp;   /* Neighbor LRP on the shared segment,
+                                       * used as nexthop and tracked port. */
+    const struct ovn_port *owner_lrp; /* Neighbor LRP that owns the network. */
+};
+
+/* A network offered by neighbor routers, collected over all connected-peer
+ * ports of the advertising router. */
+struct peer_network {
+    struct hmap_node node;            /* In the candidates, by 'net'. */
+    struct ip46_network net;
+    struct vector paths;              /* Of struct peer_network_path. */
+    const struct ovn_port *conflict_lrp; /* Set if a different neighbor
+                                          * router offers the same network. */
+};
+
+static void
+peer_network_offer(struct hmap *candidates,
+                   const struct ovn_port *advertising_op,
+                   const struct ovn_port *nbr_lrp,
+                   const struct ovn_port *owner_lrp,
+                   const struct ip46_network *net)
+{
+    /* Never re-advertise the shared segment itself. */
+    if (lrp_has_network(advertising_op, net)) {
+        return;
+    }
+
+    uint32_t hash = ip46_network_hash(net);
+    struct peer_network *pn;
+    HMAP_FOR_EACH_WITH_HASH (pn, node, hash, candidates) {
+        if (ip46_network_equals(&pn->net, net)) {
+            break;
+        }
+    }
+
+    if (!pn) {
+        pn = xzalloc(sizeof *pn);
+        pn->net = *net;
+        pn->paths = VECTOR_EMPTY_INITIALIZER(struct peer_network_path);
+        hmap_insert(candidates, &pn->node, hash);
+    } else {
+        const struct peer_network_path *path;
+        VECTOR_FOR_EACH_PTR (&pn->paths, path) {
+            if (path->owner_lrp->od != owner_lrp->od) {
+                if (!pn->conflict_lrp) {
+                    pn->conflict_lrp = owner_lrp;
+                }
+                return;
+            }
+            if (path->advertising_op == advertising_op
+                && path->nbr_lrp == nbr_lrp) {
+                /* Same path, e.g. two ports of the neighbor router in the
+                 * same network. */
+                return;
+            }
+        }
+    }
+
+    struct peer_network_path path = {
+        .advertising_op = advertising_op,
+        .nbr_lrp = nbr_lrp,
+        .owner_lrp = owner_lrp,
+    };
+    vector_push(&pn->paths, &path);
+}
+
+static void
+peer_networks_destroy(struct hmap *candidates)
+{
+    struct peer_network *pn;
+    HMAP_FOR_EACH_POP (pn, node, candidates) {
+        vector_destroy(&pn->paths);
+        free(pn);
+    }
+    hmap_destroy(candidates);
+}
+
+/* Collects the networks that the router behind 'nbr_lrp' exports to peers,
+ * i.e. the networks of its LRPs (other than 'nbr_lrp') that are selected by
+ * options:dynamic-routing-export-to-peers. */
+static void
+collect_peer_networks(const struct ovn_port *advertising_op,
+                      const struct ovn_port *nbr_lrp,
+                      struct hmap *exports_cache,
+                      struct hmap *candidates)
+{
+    if (!nbr_lrp || !nbr_lrp->nbrp) {
+        return;
+    }
+
+    const struct ovn_port *lrp;
+    HMAP_FOR_EACH (lrp, dp_node, &nbr_lrp->od->ports) {
+        if (lrp == nbr_lrp || !lrp->nbrp) {
+            continue;
+        }
+
+        const struct peer_exports *exports =
+            peer_exports_get(exports_cache, lrp);
+        const struct ip46_network *net;
+        VECTOR_FOR_EACH_PTR (&exports->networks, net) {
+            peer_network_offer(candidates, advertising_op, nbr_lrp, lrp, net);
+        }
+    }
+}
+
+/* For each port of 'od' with redistribute=connected-peer, advertise the
+ * networks that neighboring routers (directly peered, or attached to the
+ * same logical switch) export with options:dynamic-routing-export-to-peers,
+ * and install forwarding routes towards them via the neighbor's address on
+ * the shared segment.
+ *
+ * The networks are collected over all connected-peer ports of 'od' before
+ * anything is advertised.  A prefix exported by more than one neighbor
+ * router is not advertised at all, even if the neighbors are behind
+ * different ports of 'od': they are unrelated networks that overlap, so
+ * fail closed and warn.  The same neighbor reachable over several ports is
+ * not a conflict: the prefix is advertised on each of those ports, and the
+ * forwarding routes form an ECMP group towards that neighbor.
+ *
+ * 'exports_cache' holds the parsed export options of the neighbor LRPs for
+ * the current run. */
+static void
+build_peer_connected_routes(const struct ovn_datapath *od,
+                            struct hmap *exports_cache,
+                            struct dynamic_routes_data *data)
+{
+    struct hmap candidates = HMAP_INITIALIZER(&candidates);
+    const struct ovn_port *op;
+    HMAP_FOR_EACH (op, dp_node, &od->ports) {
+        enum dynamic_routing_redistribute_mode drr =
+            op->dynamic_routing_redistribute;
+        if (!drr_mode_CONNECTED_PEER_is_set(drr)) {
+            continue;
+        }
+
+        if (!op->peer) {
+            continue;
+        }
+
+        struct ovn_datapath *peer_od = op->peer->od;
+        ovs_assert(peer_od->nbs || peer_od->nbr);
+        /* Track the peer datapath for any changes. */
+        dynamic_routes_track_od(data, peer_od);
+
+        if (peer_od->nbr) {
+            /* Directly connected LR peer. */
+            collect_peer_networks(op, op->peer, exports_cache, &candidates);
+        } else {
+            const struct ovn_port *rp;
+            VECTOR_FOR_EACH (&peer_od->router_ports, rp) {
+                if (rp->peer == op || !rp->peer) {
+                    continue;
+                }
+                collect_peer_networks(op, rp->peer, exports_cache,
+                                      &candidates);
+                /* Track the LR datapath on the other side of LS. */
+                dynamic_routes_track_od(data, rp->peer->od);
+            }
+        }
+    }
+
+    const struct peer_network *pn;
+    HMAP_FOR_EACH (pn, node, &candidates) {
+        char *prefix_s = normalize_v46_prefix(&pn->net.addr, pn->net.plen);
+        if (pn->conflict_lrp) {
+            const struct peer_network_path *first =
+                vector_get_ptr(&pn->paths, 0);
+            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+            VLOG_WARN_RL(&rl, "Not advertising %s on %s: exported by more "
+                         "than one peer (%s, %s)", prefix_s, od->nbr->name,
+                         first->owner_lrp->key, pn->conflict_lrp->key);
+            free(prefix_s);
+            continue;
+        }
+
+        /* Only advertise a network that this router can forward to. */
+        const struct peer_network_path *path;
+        VECTOR_FOR_EACH_PTR (&pn->paths, path) {
+            if (add_redistribute_parsed_route(
+                    &data->parsed_routes, od, path->advertising_op,
+                    path->nbr_lrp, prefix_s, ROUTE_SOURCE_CONNECTED_PEER,
+                    &path->owner_lrp->nbrp->header_)) {
+                ar_entry_add(&data->routes, od, path->advertising_op,
+                             prefix_s, path->nbr_lrp,
+                             ROUTE_SOURCE_CONNECTED_PEER);
+            }
+        }
+        free(prefix_s);
+    }
+    peer_networks_destroy(&candidates);
 }
 
 /* For a distributed nbrec_lb, emit one Advertised_Route per (VIP IP,
@@ -984,6 +1422,7 @@ en_dynamic_routes_run(const struct engine_context *eng_ctx OVS_UNUSED,
 
     dynamic_routes_prepare_rebuild(dynamic_routes_data);
 
+    struct hmap exports_cache = HMAP_INITIALIZER(&exports_cache);
     const struct ovn_datapath *od;
     HMAP_FOR_EACH (od, key_node, &northd_data->lr_datapaths.datapaths) {
         if (!od->dynamic_routing) {
@@ -995,6 +1434,7 @@ en_dynamic_routes_run(const struct engine_context *eng_ctx OVS_UNUSED,
 
         build_connected_as_host_routes(od, &northd_data->ls_ports,
                                        dynamic_routes_data);
+        build_peer_connected_routes(od, &exports_cache, dynamic_routes_data);
 
         const struct lr_stateful_record *lr_stateful_rec =
             lr_stateful_table_find_by_uuid(&lr_stateful_data->table, od->key);
@@ -1016,6 +1456,7 @@ en_dynamic_routes_run(const struct engine_context *eng_ctx OVS_UNUSED,
                                   &northd_data->ls_ports,
                                   dynamic_routes_data);
     }
+    peer_exports_cache_destroy(&exports_cache);
 
     dynamic_routes_data->tracked =
         !hmapx_is_empty(
@@ -1134,6 +1575,8 @@ should_advertise_route(const struct ovn_datapath *advertising_od,
         return drr_mode_CONNECTED_AS_HOST_is_set(drr);
     case ROUTE_SOURCE_IC_DYNAMIC:
         return drr_mode_IC_DYNAMIC_is_set(drr);
+    case ROUTE_SOURCE_CONNECTED_PEER:
+        return drr_mode_CONNECTED_PEER_is_set(drr);
     case ROUTE_SOURCE_LEARNED:
         OVS_NOT_REACHED();
     default:
