@@ -1,5 +1,9 @@
 Post v26.09.0
 --------------
+   - Floating IPs (dnat_and_snat rules with both logical_port and
+     external_mac set) now work on logical routers without any gateway
+     chassis.  The NAT flows are generated on every chassis, without
+     is_chassis_resident gating.
    - A new routing policy action, "redirect", has been added. This is similar
      to the existing "reroute" action, except that instead of rerouting the
      packet to a new IP address, it redirects the packet out a specific
