@@ -1904,20 +1904,51 @@ consider_virtual_lport(const struct sbrec_port_binding *pb,
                        struct binding_ctx_out *b_ctx_out)
 {
     struct shash *local_bindings = &b_ctx_out->lbinding_data->bindings;
+    struct shash *binding_lports = &b_ctx_out->lbinding_data->lports;
     struct local_binding *parent_lbinding =
         pb->virtual_parent ? local_binding_find(local_bindings,
                                                 pb->virtual_parent)
         : NULL;
 
     struct binding_lport *virtual_b_lport = NULL;
+
+    /* The virtual parent can be a container (nested) lport, e.g. a trunk
+     * subport.  Container lports do not have a local binding of their own:
+     * they are attached to the local binding of their parent VIF.  In that
+     * case bind the virtual lport to the parent VIF's local binding, but only
+     * if the container lport itself is bound to this chassis. */
+    if (!parent_lbinding && pb->virtual_parent) {
+        const struct sbrec_port_binding *vparent_pb = lport_lookup_by_name(
+            b_ctx_in->sbrec_port_binding_by_name, pb->virtual_parent);
+
+        if (vparent_pb && get_lport_type(vparent_pb) == LP_CONTAINER) {
+            struct binding_lport *c_b_lport =
+                binding_lport_find(binding_lports, pb->virtual_parent);
+            if (!c_b_lport || !c_b_lport->pb) {
+                /* The container lport may not have been considered yet. */
+                consider_container_lport(vparent_pb, LP_CONTAINER, b_ctx_in,
+                                         b_ctx_out);
+                c_b_lport = binding_lport_find(binding_lports,
+                                               pb->virtual_parent);
+            }
+
+            if (c_b_lport && c_b_lport->lbinding
+                && is_binding_lport_this_chassis(c_b_lport,
+                                                 b_ctx_in->chassis_rec)) {
+                virtual_b_lport =
+                    local_binding_add_lport(binding_lports,
+                                            c_b_lport->lbinding, pb,
+                                            LP_VIRTUAL);
+            }
+        }
+    }
+
     /* Unlike container lports, we don't have to create parent_lbinding if
      * it is NULL. This is because, if parent_lbinding is not present, it
      * means the virtual port can't bind in this chassis.
      * Note: pinctrl module binds the virtual lport when it sees ARP
      * packet from the parent lport. */
     if (parent_lbinding) {
-        struct shash *binding_lports = &b_ctx_out->lbinding_data->lports;
-
         struct binding_lport *parent_b_lport =
             binding_lport_find(binding_lports, pb->virtual_parent);
 
@@ -3941,9 +3972,19 @@ binding_lport_check_and_cleanup(struct binding_lport *b_lport,
         break;
 
     case LP_VIRTUAL:
-        if (!b_lport->pb->virtual_parent ||
-            strcmp(b_lport->pb->virtual_parent, b_lport->lbinding->name)) {
+        if (!b_lport->pb->virtual_parent) {
             cleanup_blport = true;
+        } else if (strcmp(b_lport->pb->virtual_parent,
+                          b_lport->lbinding->name)) {
+            /* The virtual parent may be a container lport attached to the
+             * same local binding (see consider_virtual_lport()). */
+            struct binding_lport *vparent_b_lport =
+                binding_lport_find(binding_lports,
+                                   b_lport->pb->virtual_parent);
+            if (!vparent_b_lport || vparent_b_lport->type != LP_CONTAINER
+                || vparent_b_lport->lbinding != b_lport->lbinding) {
+                cleanup_blport = true;
+            }
         }
         break;
 

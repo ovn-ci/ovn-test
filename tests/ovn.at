@@ -48885,3 +48885,186 @@ AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([virtual port with container (trunk subport) parents - dataplane])
+AT_KEYWORDS([virtual ports container parent])
+CHECK_SCAPY
+ovn_start
+
+net_add n1
+for i in 1 2 3; do
+    sim_add hv$i
+    as hv$i
+    ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+
+# Trunk parent VIFs (one per hypervisor) and a client VIF.
+as hv1 ovs-vsctl -- add-port br-int hv1-vif1 -- \
+    set interface hv1-vif1 external-ids:iface-id=trunk1 \
+    options:tx_pcap=hv1/vif1-tx.pcap options:rxq_pcap=hv1/vif1-rx.pcap \
+    ofport-request=1
+as hv2 ovs-vsctl -- add-port br-int hv2-vif1 -- \
+    set interface hv2-vif1 external-ids:iface-id=trunk2 \
+    options:tx_pcap=hv2/vif1-tx.pcap options:rxq_pcap=hv2/vif1-rx.pcap \
+    ofport-request=1
+as hv3 ovs-vsctl -- add-port br-int hv3-vif1 -- \
+    set interface hv3-vif1 external-ids:iface-id=sw1-p1 \
+    options:tx_pcap=hv3/vif1-tx.pcap options:rxq_pcap=hv3/vif1-rx.pcap \
+    ofport-request=1
+
+# Parent network (trunk parent ports).
+check ovn-nbctl ls-add parent-net
+check ovn-nbctl lsp-add parent-net trunk1
+check ovn-nbctl lsp-set-addresses trunk1 "50:54:00:00:01:01 192.168.10.11"
+check ovn-nbctl lsp-add parent-net trunk2
+check ovn-nbctl lsp-set-addresses trunk2 "50:54:00:00:01:02 192.168.10.12"
+
+# Service subnet: one subport (container port) per NAT pod, same VLAN tag.
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 sp1 trunk1 100
+check ovn-nbctl lsp-set-addresses sp1 "50:54:00:00:00:03 10.0.0.3"
+check ovn-nbctl lsp-set-port-security sp1 "50:54:00:00:00:03 10.0.0.3 10.0.0.10"
+check ovn-nbctl lsp-add sw0 sp2 trunk2 100
+check ovn-nbctl lsp-set-addresses sp2 "50:54:00:00:00:04 10.0.0.4"
+check ovn-nbctl lsp-set-port-security sp2 "50:54:00:00:00:04 10.0.0.4 10.0.0.10"
+
+# VIP as Neutron creates it: virtual port, parents are the subports.
+check ovn-nbctl lsp-add sw0 sw0-vir
+check ovn-nbctl lsp-set-addresses sw0-vir "50:54:00:00:00:10 10.0.0.10"
+check ovn-nbctl lsp-set-type sw0-vir virtual
+check ovn-nbctl set logical_switch_port sw0-vir options:virtual-ip=10.0.0.10
+check ovn-nbctl set logical_switch_port sw0-vir options:virtual-parents=sp1,sp2
+
+check ovn-nbctl ls-add sw1
+check ovn-nbctl lsp-add sw1 sw1-p1
+check ovn-nbctl lsp-set-addresses sw1-p1 "40:54:00:00:00:03 20.0.0.3"
+
+check ovn-nbctl lr-add lr0
+check ovn-nbctl lrp-add lr0 lr0-sw0 00:00:00:00:ff:01 10.0.0.1/24
+check ovn-nbctl lsp-add-router-port sw0 sw0-lr0 lr0-sw0
+check ovn-nbctl lrp-add lr0 lr0-sw1 00:00:00:00:ff:02 20.0.0.1/24
+check ovn-nbctl lsp-add-router-port sw1 sw1-lr0 lr0-sw1
+
+wait_for_ports_up trunk1 trunk2 sp1 sp2 sw1-p1
+check ovn-nbctl --wait=hv sync
+
+send_garp() {
+    local hv=$1 mac=$2
+    local pkt=$(fmt_pkt "Ether(dst='ff:ff:ff:ff:ff:ff', src='$mac')/ \
+        Dot1Q(vlan=100)/ARP(op=1, hwsrc='$mac', hwdst='00:00:00:00:00:00', \
+        psrc='10.0.0.10', pdst='10.0.0.10')")
+    as hv$hv ovs-appctl netdev-dummy/receive hv$hv-vif1 $pkt
+}
+
+send_ping() {
+    local pkt=$(fmt_pkt "Ether(dst='00:00:00:00:ff:02', src='40:54:00:00:00:03')/ \
+        IP(src='20.0.0.3', dst='10.0.0.10', ttl=64)/ICMP()")
+    as hv3 ovs-appctl netdev-dummy/receive hv3-vif1 $pkt
+}
+
+expected_on() {
+    fmt_pkt "Ether(dst='$1', src='00:00:00:00:ff:01')/Dot1Q(vlan=100)/ \
+        IP(src='20.0.0.3', dst='10.0.0.10', ttl=63)/ICMP()"
+}
+
+count_pkt() {
+    $PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" $1 | grep -c "$2"
+}
+
+# Pod A (sp1 on hv1) becomes master: GARP with the subport MAC, VLAN 100.
+send_garp 1 50:54:00:00:00:03
+wait_row_count MAC_Binding 1 ip=10.0.0.10 mac='"50:54:00:00:00:03"'
+
+exp1=$(expected_on 50:54:00:00:00:03)
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([send_ping; test $(count_pkt hv1/vif1-tx.pcap $exp1) -ge 1])
+
+# Failover: pod B (sp2 on hv2) sends GARP.
+send_garp 2 50:54:00:00:00:04
+wait_row_count MAC_Binding 1 ip=10.0.0.10 mac='"50:54:00:00:00:04"'
+
+exp2=$(expected_on 50:54:00:00:00:04)
+check ovn-nbctl --wait=hv sync
+OVS_WAIT_UNTIL([send_ping; test $(count_pkt hv2/vif1-tx.pcap $exp2) -ge 1])
+
+OVN_CLEANUP([hv1],[hv2],[hv3])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([virtual port with container (trunk subport) parents - binding])
+AT_KEYWORDS([virtual ports container parent])
+CHECK_SCAPY
+ovn_start
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+    ovs-vsctl -- add-port br-int hv$i-vif1 -- \
+        set interface hv$i-vif1 external-ids:iface-id=trunk$i \
+        options:tx_pcap=hv$i/vif1-tx.pcap options:rxq_pcap=hv$i/vif1-rx.pcap \
+        ofport-request=1
+done
+
+check ovn-nbctl ls-add parent-net
+check ovn-nbctl lsp-add parent-net trunk1
+check ovn-nbctl lsp-set-addresses trunk1 "50:54:00:00:01:01 192.168.10.11"
+check ovn-nbctl lsp-add parent-net trunk2
+check ovn-nbctl lsp-set-addresses trunk2 "50:54:00:00:01:02 192.168.10.12"
+
+check ovn-nbctl ls-add sw0
+check ovn-nbctl lsp-add sw0 sp1 trunk1 100
+check ovn-nbctl lsp-set-addresses sp1 "50:54:00:00:00:03 10.0.0.3"
+check ovn-nbctl lsp-set-port-security sp1 "50:54:00:00:00:03 10.0.0.3 10.0.0.10"
+check ovn-nbctl lsp-add sw0 sp2 trunk2 100
+check ovn-nbctl lsp-set-addresses sp2 "50:54:00:00:00:04 10.0.0.4"
+check ovn-nbctl lsp-set-port-security sp2 "50:54:00:00:00:04 10.0.0.4 10.0.0.10"
+
+check ovn-nbctl lsp-add sw0 sw0-vir
+check ovn-nbctl lsp-set-addresses sw0-vir "50:54:00:00:00:10 10.0.0.10"
+check ovn-nbctl lsp-set-type sw0-vir virtual
+check ovn-nbctl set logical_switch_port sw0-vir options:virtual-ip=10.0.0.10
+check ovn-nbctl set logical_switch_port sw0-vir options:virtual-parents=sp1,sp2
+
+# is_chassis_resident() on the VIP is what distributed NAT relies on.
+check ovn-nbctl acl-add sw0 to-lport 1000 'is_chassis_resident("sw0-vir") && ip4' allow
+
+wait_for_ports_up trunk1 trunk2 sp1 sp2
+check ovn-nbctl --wait=hv sync
+
+send_garp() {
+    local hv=$1 mac=$2
+    local pkt=$(fmt_pkt "Ether(dst='ff:ff:ff:ff:ff:ff', src='$mac')/ \
+        Dot1Q(vlan=100)/ARP(op=1, hwsrc='$mac', hwdst='00:00:00:00:00:00', \
+        psrc='10.0.0.10', pdst='10.0.0.10')")
+    as hv$hv ovs-appctl netdev-dummy/receive hv$hv-vif1 $pkt
+}
+
+hv1_uuid=$(fetch_column Chassis _uuid name=hv1)
+hv2_uuid=$(fetch_column Chassis _uuid name=hv2)
+
+# GARP from the subport of pod A: the VIP must be bound to hv1, parent sp1,
+# and stay bound (not claimed and released again).
+send_garp 1 50:54:00:00:00:03
+wait_column "$hv1_uuid" Port_Binding chassis logical_port=sw0-vir
+wait_column "sp1" Port_Binding virtual_parent logical_port=sw0-vir
+sleep 2
+check_column "$hv1_uuid" Port_Binding chassis logical_port=sw0-vir
+check_column "sp1" Port_Binding virtual_parent logical_port=sw0-vir
+
+# Failover: GARP from the subport of pod B moves the VIP to hv2.
+send_garp 2 50:54:00:00:00:04
+wait_column "$hv2_uuid" Port_Binding chassis logical_port=sw0-vir
+wait_column "sp2" Port_Binding virtual_parent logical_port=sw0-vir
+sleep 2
+check_column "$hv2_uuid" Port_Binding chassis logical_port=sw0-vir
+check_column "sp2" Port_Binding virtual_parent logical_port=sw0-vir
+
+OVN_CLEANUP([hv1],[hv2])
+AT_CLEANUP
+])
