@@ -60,9 +60,10 @@ jobs:
             cp upstream/utilities/checkpatch.py checkpatch.py
           fi
 
-      # Errors fail the job.  With only warnings the job passes with a
-      # warning annotation titled like workflows.warning_annotation, and
-      # LeadTestKit reports a warning with its text.
+      # Errors fail the job and the output goes into an error annotation.
+      # With only warnings the job passes with a warning annotation titled
+      # like workflows.warning_annotation, and LeadTestKit reports a warning
+      # with its text.
       - name: Run checkpatch
         run: |
           status=0
@@ -74,15 +75,17 @@ jobs:
             printf '== Patch: "%s" ==\n' "$(cat patch-subject.txt)"
             printf '````'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$status" -ne 0 ] && ! grep -q '^ERROR' checkpatch.log &&
-             grep -q '^WARNING' checkpatch.log; then
-            python3 - checkpatch.log <<'EOF'
+          [ "$status" -eq 0 ] && exit 0
+          level=error
+          if ! grep -q '^ERROR' checkpatch.log && grep -q '^WARNING' checkpatch.log; then
+            level=warning
+          fi
+          python3 - "$level" checkpatch.log <<'EOF'
           import sys
-          text = open(sys.argv[1]).read().strip()
+          text = open(sys.argv[2]).read().strip()
           for c, e in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
               text = text.replace(c, e)
-          print("::warning title=leadtest::" + text)
+          print("::%s title=leadtest::%s" % (sys.argv[1], text))
           EOF
-            exit 0
-          fi
+          [ "$level" = warning ] && exit 0
           exit "$status"
