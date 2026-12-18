@@ -5141,6 +5141,124 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([spine-leaf: transit spine ports claimed by gateways, VIFs elsewhere])
+AT_KEYWORDS([spine leaf])
+CHECK_SCAPY
+
+ovn_init_ic_db
+
+ovn_start az1
+ovn_start az2
+
+# Logical network:
+# Single network 172.16.1.0/24.  Two leaf switches in two AZs connected to a
+# transit spine switch via 'switch' ports.  In each zone the transit spine
+# port is claimed by an interconnection gateway, while the VIF of the leaf
+# switch is on another chassis that is not an interconnection gateway and so
+# has no tunnels to the other zone.
+
+ovn-ic-nbctl ts-add spine
+ovn_as az1 check ovn-nbctl ls-add ls1
+ovn_as az2 check ovn-nbctl ls-add ls2
+
+OVS_WAIT_FOR_OUTPUT([ovn-ic-sbctl show], [0], [dnl
+availability-zone az1
+availability-zone az2
+])
+check ovn-ic-nbctl --wait=sb sync
+
+for az in 1 2; do
+    ovn_as az$az
+    check ovn-nbctl lsp-add spine spine-to-ls$az
+    check ovn-nbctl lsp-add ls$az ls$az-to-spine
+    check ovn-nbctl lsp-set-type spine-to-ls$az switch peer=ls$az-to-spine
+    check ovn-nbctl lsp-set-type ls$az-to-spine switch peer=spine-to-ls$az
+    check ovn-nbctl lsp-add ls$az ls$az-lp1 \
+        -- lsp-set-addresses ls$az-lp1 "f0:00:00:01:02:0$az 172.16.1.$az"
+done
+
+net_add n1
+for az in 1 2; do
+    sim_add gw$az
+    as gw$az
+    check ovs-vsctl add-br br-phys
+    ovn_az_attach az$az n1 br-phys 192.168.$az.1 16
+    check ovs-vsctl set open . external-ids:ovn-is-interconn=true
+
+    sim_add hv$az
+    as hv$az
+    check ovs-vsctl add-br br-phys
+    ovn_az_attach az$az n1 br-phys 192.168.$az.2 16
+    ovs-vsctl -- add-port br-int vif$az -- \
+        set interface vif$az external-ids:iface-id=ls$az-lp1 \
+        options:tx_pcap=hv$az/vif$az-tx.pcap \
+        options:rxq_pcap=hv$az/vif$az-rx.pcap \
+        ofport-request=1
+
+    # Bind the transit switch port to the gateway of the zone.
+    check ovn_as az$az ovn-nbctl lsp-set-options spine-to-ls$az \
+        requested-chassis=gw$az
+done
+
+OVN_POPULATE_ARP
+
+# Wait for the spine ports to be claimed by the gateways and for ovn-ic to
+# create the remote ports bound to the gateway of the other zone.
+for az in 1 2; do
+    ovn_as az$az
+    wait_for_ports_up ls$az-lp1
+    gw=$(fetch_column Chassis _uuid name=gw$az)
+    wait_column "$gw" Port_Binding chassis logical_port=spine-to-ls$az
+done
+check ovn-ic-nbctl --wait=sb sync
+for az in 1 2; do
+    other=$((3 - az))
+    ovn_as az$az
+    OVS_WAIT_UNTIL([test -n "$(fetch_column Chassis _uuid name=gw$other)"])
+    gw=$(fetch_column Chassis _uuid name=gw$other)
+    wait_column "$gw" Port_Binding chassis logical_port=spine-to-ls$other
+    check ovn-nbctl --wait=hv sync
+done
+
+# The regular chassis has no tunnel to the gateway of the other zone, so the
+# packet that enters the spine from the leaf must be sent to the local
+# gateway, which claimed the spine port.
+AT_CHECK([as hv1 ovs-vsctl --bare --columns=name find interface type=geneve \
+            | grep . | sort], [0], [dnl
+ovn-gw1-0
+])
+
+src_mac="f0:00:00:01:02:01"
+dst_mac="f0:00:00:01:02:02"
+packet=$(fmt_pkt "Ether(dst='${dst_mac}', src='${src_mac}')/ \
+                  IP(src='172.16.1.1', dst='172.16.1.2')/ \
+                  UDP(sport=1538, dport=4369)")
+reply=$(fmt_pkt "Ether(dst='${src_mac}', src='${dst_mac}')/ \
+                 IP(src='172.16.1.2', dst='172.16.1.1')/ \
+                 UDP(sport=4369, dport=1538)")
+
+AT_CHECK([as hv1 ovs-appctl ofproto/trace --names br-int in_port=vif1 \
+            $packet | tail -1 | grep -oE 'tnl_push|br-phys_n1|vif[[0-9]]'], \
+         [0], [dnl
+tnl_push
+br-phys_n1
+])
+
+check as hv1 ovs-appctl netdev-dummy/receive vif1 $packet
+AT_CHECK([echo $packet > expected])
+OVN_CHECK_PACKETS([hv2/vif2-tx.pcap], [expected])
+
+# The reply only needs the FDB entry learned by the first packet, and takes
+# the same path in the opposite direction.
+check as hv2 ovs-appctl netdev-dummy/receive vif2 $reply
+AT_CHECK([echo $reply > reply])
+OVN_CHECK_PACKETS([hv1/vif1-tx.pcap], [reply])
+
+OVN_CLEANUP_IC([az1], [az2])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-ic -- Delete route lsp orphan])
 
 ovn_init_ic_db

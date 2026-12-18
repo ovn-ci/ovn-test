@@ -1662,6 +1662,28 @@ physical_should_eval_peer_port(const struct sbrec_port_binding *binding,
            (type == LP_L3GATEWAY && binding->chassis == chassis);
 }
 
+/* Returns the chassis that claimed 'peer', if 'binding' is the port of a
+ * logical switch connected to the transit switch port 'peer' (a pair of
+ * "switch" ports in a spine-leaf topology with a transit spine).  Only that
+ * chassis can exchange the transit switch traffic with other availability
+ * zones: remote zones learn it from ovn-ic as the port's gateway, and send
+ * their traffic only to it.  Packets entering the transit switch from the
+ * leaf switch must therefore cross it on that chassis.  Returns NULL if
+ * 'binding' is not such a port or if 'peer' is not claimed. */
+static const struct sbrec_chassis *
+get_transit_peer_chassis(const struct sbrec_port_binding *binding,
+                         const struct sbrec_port_binding *peer)
+{
+    if (!peer || !peer->chassis
+        || !smap_get(&peer->datapath->external_ids, "interconn-ts")
+        || smap_get(&binding->datapath->external_ids, "interconn-ts")
+        || strcmp(datapath_get_nb_type(binding->datapath),
+                  "logical-switch")) {
+        return NULL;
+    }
+    return peer->chassis;
+}
+
 enum access_type {
     PORT_LOCAL = 0,
     PORT_LOCALNET,
@@ -2198,6 +2220,62 @@ is_nf_inline_port(const struct sbrec_port_binding *binding)
     return is_nf && smap_get(&binding->options, "nf-linked-port");
 }
 
+static void fanout_to_chassis_flow_based(const struct physical_ctx *,
+                                         struct sset *remote_chassis,
+                                         const struct sbrec_datapath_binding *,
+                                         uint16_t outport, bool is_ramp_switch,
+                                         struct ofpbuf *remote_ofpacts);
+static void fanout_to_chassis_port_based(enum mf_field_id mff_ovn_geneve,
+                                         struct sset *remote_chassis,
+                                         const struct hmap *chassis_tunnels,
+                                         const struct sbrec_datapath_binding *,
+                                         uint16_t outport, bool is_ramp_switch,
+                                         struct ofpbuf *remote_ofpacts);
+
+/* Table 42 (OFTABLE_REMOTE_OUTPUT), priority 100.
+ * ================================================
+ *
+ * Tunnels packets whose logical output port is the leaf side 'binding' of a
+ * transit spine port claimed by another chassis to that chassis, which then
+ * runs the egress pipeline of the leaf switch and the transit switch
+ * pipeline.  See get_transit_peer_chassis(). */
+static void
+put_transit_peer_redirect(const struct physical_ctx *ctx,
+                          const struct sbrec_port_binding *binding,
+                          const struct sbrec_chassis *transit_chassis,
+                          struct ofpbuf *ofpacts_p,
+                          struct ovn_desired_flow_table *flow_table)
+{
+    struct sset chassis = SSET_INITIALIZER(&chassis);
+    sset_add(&chassis, transit_chassis->name);
+
+    ofpbuf_clear(ofpacts_p);
+    if (ctx->use_flow_based_tunnels) {
+        fanout_to_chassis_flow_based(ctx, &chassis, binding->datapath,
+                                     binding->tunnel_key, false, ofpacts_p);
+    } else {
+        fanout_to_chassis_port_based(ctx->mff_ovn_geneve, &chassis,
+                                     ctx->chassis_tunnels, binding->datapath,
+                                     binding->tunnel_key, false, ofpacts_p);
+    }
+    sset_destroy(&chassis);
+
+    if (!ofpacts_p->size) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 1);
+        VLOG_WARN_RL(&rl, "Failed to locate tunnel to reach chassis %s "
+                     "for transit switch peer of port %s.",
+                     transit_chassis->name, binding->logical_port);
+        return;
+    }
+
+    struct match match;
+    match_outport_dp_and_port_keys(&match, binding->datapath->tunnel_key,
+                                   binding->tunnel_key);
+    ofctrl_add_flow(flow_table, OFTABLE_REMOTE_OUTPUT, 100,
+                    binding->header_.uuid.parts[0], &match, ofpacts_p,
+                    &binding->header_.uuid);
+}
+
 static void
 consider_port_binding(const struct physical_ctx *ctx,
                       const struct sbrec_port_binding *binding,
@@ -2269,6 +2347,13 @@ consider_port_binding(const struct physical_ctx *ctx,
         ofctrl_add_flow(flow_table, OFTABLE_LOG_TO_PHY, 100,
                         binding->header_.uuid.parts[0],
                         &match, ofpacts_p, &binding->header_.uuid);
+
+        const struct sbrec_chassis *transit_chassis =
+            type == LP_PATCH ? get_transit_peer_chassis(binding, peer) : NULL;
+        if (transit_chassis && transit_chassis != ctx->chassis) {
+            put_transit_peer_redirect(ctx, binding, transit_chassis,
+                                      ofpacts_p, flow_table);
+        }
         return;
     }
     if (type == LP_CHASSISREDIRECT
@@ -3030,11 +3115,20 @@ consider_mc_group(const struct physical_ctx *ctx,
                                   port->parent_port : port->logical_port;
 
         if (type == LP_PATCH) {
-            if (ldp->is_transit_switch) {
+            const struct sbrec_chassis *transit_chassis =
+                ldp->is_transit_switch ? NULL : get_transit_peer_chassis(
+                    port, get_binding_peer(ctx->sbrec_port_binding_by_name,
+                                           port, type));
+            if (ldp->is_transit_switch || transit_chassis == ctx->chassis) {
+                /* Ports of the transit switch and the leaf side of a
+                 * transit spine port claimed by this chassis are processed
+                 * here also for packets received from other chassis. */
                 local_set_ct_zone_and_output_pb(port->tunnel_key, zone_id,
                                                 &local_ctx->ofpacts);
                 flood_querier_port_add(flood_ports, &n_flood_ports,
                                        port->tunnel_key, zone_id);
+            } else if (transit_chassis) {
+                sset_add(&remote_chassis, transit_chassis->name);
             } else {
                 local_output_pb(port->tunnel_key, &remote_ctx->ofpacts);
                 local_output_pb(port->tunnel_key, &ramp_ctx->ofpacts);
@@ -3860,6 +3954,14 @@ physical_handle_flows_for_lport(const struct sbrec_port_binding *pb,
     enum en_lport_type type = get_lport_type(pb);
     if (type == LP_VTEP) {
         /* Cannot handle changes to vtep lports (yet). */
+        return false;
+    }
+
+    if (type == LP_PATCH
+        && sbrec_port_binding_is_updated(pb, SBREC_PORT_BINDING_COL_CHASSIS)
+        && smap_get(&pb->datapath->external_ids, "interconn-ts")) {
+        /* Multicast groups of the peer switch depend on the chassis that
+         * claimed this transit switch port.  See consider_mc_group(). */
         return false;
     }
 

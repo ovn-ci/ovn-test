@@ -3129,6 +3129,20 @@ consider_patch_port_for_local_datapaths(const struct sbrec_port_binding *pb,
 
     /* If this chassis is requested - try to claim. */
     if (pb->requested_chassis == b_ctx_in->chassis_rec) {
+        if (!ld) {
+            /* Other chassis send the traffic of a claimed port to this
+             * chassis, e.g. the traffic of a transit switch port of type
+             * "switch" coming from other availability zones, or from the
+             * chassis with VIFs on the connected leaf switch.  Process its
+             * datapath here even if there are no local VIFs on it or on
+             * the connected switches. */
+            add_local_datapath(b_ctx_in->sbrec_datapath_binding_by_key,
+                               b_ctx_in->sbrec_port_binding_by_datapath,
+                               b_ctx_in->sbrec_port_binding_by_name,
+                               pb->datapath, b_ctx_in->chassis_rec,
+                               b_ctx_out->local_datapaths,
+                               b_ctx_out->tracked_dp_bindings);
+        }
         return claim_lport(pb, NULL, b_ctx_in->chassis_rec, NULL,
                            !b_ctx_in->ovnsb_idl_txn, false,
                            b_ctx_out->tracked_dp_bindings,
