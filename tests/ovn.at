@@ -10769,6 +10769,22 @@ AT_CHECK([ovn-nbctl --wait=sb clear logical_switch_port c8 tag_request])
 AT_CHECK([ovn-nbctl lsp-get-tag c8], [0], [])
 check_column "" Port_Binding tag logical_port=c8
 
+AS_BOX([detach child port with up=false in the same transaction])
+dnl A CMS that detaches a child port (e.g., Neutron removing a trunk
+dnl subport) clears parent_name and tag_request and sets up=false at once.
+dnl The Port_Binding is recreated because the port type changed, and the
+dnl derived tag must be cleared in the same northd run.
+AT_CHECK([ovn-nbctl --wait=sb lsp-add ls1 c9 parent2 43])
+AT_CHECK([ovn-nbctl lsp-get-tag c9], [0], [43
+])
+check_row_count Port_Binding 1 logical_port=c9 tag=43
+AT_CHECK([ovn-nbctl --wait=sb clear logical_switch_port c9 parent_name -- \
+    clear logical_switch_port c9 tag_request -- \
+    set logical_switch_port c9 up=false])
+AT_CHECK([ovn-nbctl lsp-get-tag c9], [0], [])
+check_column "" Port_Binding tag logical_port=c9
+check_column "" Port_Binding parent_port logical_port=c9
+
 AS_BOX([tag_request without parent_name])
 AT_CHECK([ovn-nbctl ls-add ls2])
 dnl When there is no parent_name provided (for say, 'localnet'), 'tag_request'

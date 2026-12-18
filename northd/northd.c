@@ -4668,8 +4668,16 @@ build_ports(struct ovsdb_idl_txn *ovnsb_txn,
         ovs_list_remove(&op->list);
     }
 
-    /* Add southbound record for each unmatched northbound record. */
+    /* Add southbound record for each unmatched northbound record.
+     * Ports end up here when they are new, and also when their
+     * Port_Binding was recreated because the port type changed, e.g.,
+     * when 'parent_name' was cleared on a child port.  Do the tag
+     * allocation for them too, otherwise a derived 'tag' left over from
+     * the old type stays set until a later full recompute. */
     LIST_FOR_EACH_SAFE (op, list, &nb_only) {
+        if (op->nbsp) {
+            tag_alloc_create_new_tag(&tag_alloc_table, op->nbsp);
+        }
         op->sb = sbrec_port_binding_insert(ovnsb_txn);
         ovn_port_update_sbrec(ovnsb_txn, sbrec_chassis_by_name,
                               sbrec_chassis_by_hostname,
