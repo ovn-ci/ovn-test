@@ -17391,6 +17391,163 @@ MULTICHASSIS_PATH_MTU_DISCOVERY_TEST([ipv6], [geneve], [1404])
 MULTICHASSIS_PATH_MTU_DISCOVERY_TEST([ipv4], [vxlan], [1432])
 MULTICHASSIS_PATH_MTU_DISCOVERY_TEST([ipv6], [vxlan], [1412])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([multichassis port: path mtu flows are owned by the multichassis port])
+AT_KEYWORDS([multi-chassis])
+CHECK_SCAPY
+ovn_start
+
+net_add n1
+for i in 1 2 3; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+    check ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
+done
+
+check ovn-nbctl ls-add ls0
+check ovn-nbctl lsp-add-localnet-port ls0 public phys
+
+# Usage: add_vif NAME MAC IP CHASSIS...
+# Single chassis: a regular VIF.  Two chassis: a multichassis port that is
+# being live migrated, plugged on both.
+add_vif() {
+    local name=$1 mac=$2 ip=$3; shift 3
+    local chassis=$(echo "$@" | tr ' ' ',')
+    check ovn-nbctl lsp-add ls0 $name -- \
+        lsp-set-addresses $name "$mac $ip" -- \
+        lsp-set-options $name requested-chassis=$chassis activation-strategy=rarp
+    for hv in "$@"; do
+        as $hv check ovs-vsctl -- add-port br-int $name -- \
+            set Interface $name external-ids:iface-id=$name
+    done
+}
+
+# Prints "<detect total> <detect owned> <process total> <process owned>":
+# path MTU flows in tables 42/43 on hypervisor $1, total and owned by
+# logical port $2 (cookie = first 32 bits of its Port_Binding uuid).
+pmtu_flows() {
+    local uuid=$(fetch_column Port_Binding _uuid logical_port=$2)
+    local cookie=$(printf "0x%x" 0x${uuid:0:8})
+    local detect=$(as $1 ovs-ofctl dump-flows br-int \
+                   table=OFTABLE_OUTPUT_LARGE_PKT_DETECT | grep check_pkt_larger)
+    local process=$(as $1 ovs-ofctl dump-flows br-int \
+                    table=OFTABLE_OUTPUT_LARGE_PKT_PROCESS | grep "priority=100,")
+    echo $(printf "%s" "$detect" | grep -c .) \
+         $(printf "%s" "$detect" | grep -c "cookie=$cookie,") \
+         $(printf "%s" "$process" | grep -c .) \
+         $(printf "%s" "$process" | grep -c "cookie=$cookie,")
+}
+
+# Usage: check_pmtu_flows PORT EXPECTED_HV1 EXPECTED_HV2 EXPECTED_HV3
+# Checks the flows, then recomputes on all chassis and checks again, so
+# incremental processing must agree with a full recompute.
+check_pmtu_flows() {
+    local port=$1; shift
+    local expected=("$@")
+    for pass in incremental recompute; do
+        if test $pass = recompute; then
+            for hv in hv1 hv2 hv3; do
+                as $hv check ovn-appctl -t ovn-controller recompute
+            done
+            check ovn-nbctl --wait=hv sync
+        fi
+        for i in 0 1 2; do
+            echo "$pass: hv$((i + 1)) $port expect ${expected[[$i]]}"
+            OVS_WAIT_UNTIL([test "$(pmtu_flows hv$((i + 1)) $port)" = \
+                                 "${expected[[$i]]}"])
+        done
+    done
+}
+
+add_vif multi1 00:00:00:00:00:f0 10.0.0.10 hv1 hv2
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+AS_BOX([Flows exist without any remote port in the datapath])
+check_pmtu_flows multi1 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+
+AS_BOX([Remote ports do not take over the flows, third chassis has none])
+add_vif local3 00:00:00:00:02:03 10.0.2.3 hv3
+for i in 1 2 3 4 5; do
+    add_vif remote$i 00:00:00:00:01:0$i 10.0.1.$i hv2
+done
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+check_pmtu_flows multi1 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+
+AS_BOX([Flows survive RARP activation on the destination])
+packet=$(fmt_pkt "Ether(dst='ff:ff:ff:ff:ff:ff', src='00:00:00:00:00:f0', \
+                  type=0x8035)/ARP(op=1, hwsrc='00:00:00:00:00:f0', \
+                  hwdst='00:00:00:00:00:00', psrc='10.0.0.10', pdst='10.0.0.10')")
+as hv2 check ovs-appctl netdev-dummy/receive multi1 $packet
+multi1_uuid=$(fetch_column Port_Binding _uuid logical_port=multi1)
+OVS_WAIT_UNTIL([test xhv2 = x$(ovn-sbctl get Port_Binding $multi1_uuid \
+                options:additional-chassis-activated | tr -d '""')])
+check ovn-nbctl --wait=hv sync
+check_pmtu_flows multi1 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+
+AS_BOX([MTU change of the multichassis interface is honored])
+pkt_len() {
+    as $1 ovs-ofctl dump-flows br-int table=OFTABLE_OUTPUT_LARGE_PKT_DETECT | \
+        grep -o "check_pkt_larger([[0-9]]*)" | sort -u
+}
+old_len=$(pkt_len hv1 | grep -o "[[0-9]]*")
+as hv1 check ovs-vsctl set interface multi1 mtu_request=1400
+new_len=$((old_len - 100))
+OVS_WAIT_UNTIL([test "$(pkt_len hv1)" = "check_pkt_larger($new_len)"])
+check_pmtu_flows multi1 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+AT_CHECK([test "$(pkt_len hv1)" = "check_pkt_larger($new_len)"])
+
+AS_BOX([Flows stay when remote ports leave the datapath])
+for i in 1 2 3 4 5; do
+    check ovn-nbctl lsp-del remote$i
+done
+check ovn-nbctl --wait=hv sync
+check_pmtu_flows multi1 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+
+AS_BOX([Flows are removed when migration finishes])
+# Keep the datapath local to hv1 after the move, as with other VMs there.
+add_vif local1 00:00:00:00:02:01 10.0.2.1 hv1
+wait_for_ports_up local1
+check ovn-nbctl --wait=hv lsp-set-options multi1 requested-chassis=hv2
+# Like Nova does on the source after live migration.
+as hv1 check ovs-vsctl del-port br-int multi1
+check ovn-nbctl --wait=hv sync
+check_pmtu_flows multi1 "0 0 0 0" "0 0 0 0" "0 0 0 0"
+
+AS_BOX([Two multichassis ports at once])
+add_vif local2 00:00:00:00:02:02 10.0.2.2 hv2
+add_vif multi2 00:00:00:00:00:f1 10.0.0.20 hv1 hv2
+add_vif multi3 00:00:00:00:00:f2 10.0.0.30 hv1 hv2
+wait_for_ports_up
+check ovn-nbctl --wait=hv sync
+
+AS_BOX([Each multichassis port owns its own flows])
+check_pmtu_flows multi2 "8 4 8 4" "8 4 8 4" "0 0 0 0"
+check_pmtu_flows multi3 "8 4 8 4" "8 4 8 4" "0 0 0 0"
+
+AS_BOX([Cancelled migration removes only that port's flows])
+check ovn-nbctl --wait=hv lsp-set-options multi2 requested-chassis=hv1
+as hv2 check ovs-vsctl del-port br-int multi2
+check ovn-nbctl --wait=hv sync
+check_pmtu_flows multi2 "4 0 4 0" "4 0 4 0" "0 0 0 0"
+check_pmtu_flows multi3 "4 4 4 4" "4 4 4 4" "0 0 0 0"
+
+AS_BOX([Deleting a port in the middle of migration removes its flows])
+multi3_uuid=$(fetch_column Port_Binding _uuid logical_port=multi3)
+check ovn-nbctl --wait=hv lsp-del multi3
+for hv in hv1 hv2 hv3; do
+    OVS_WAIT_UNTIL([test "$(as $hv ovs-ofctl dump-flows br-int \
+        table=OFTABLE_OUTPUT_LARGE_PKT_DETECT | grep -c check_pkt_larger)" = 0])
+done
+check_pmtu_flows multi2 "0 0 0 0" "0 0 0 0" "0 0 0 0"
+
+OVN_CLEANUP([hv1],[hv2],[hv3])
+AT_CLEANUP
+])
+
 m4_define([ACTIVATION_STRATEGY_TEST],
   [OVN_FOR_EACH_NORTHD([
     AT_SETUP([options:activation-strategy=$1 for logical port])
