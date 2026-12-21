@@ -1585,6 +1585,109 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-ic -- withdraw learned connected routes with the same prefix])
+
+# Several AZs advertise the same connected prefix; withdrawing one must
+# remove that route from az1's route group, not another with the same key.
+
+ovn_init_ic_db
+ovn-ic-nbctl ts-add ts1
+for i in 1 2 3 4 5; do
+    ovn_start az$i
+    ovn_as az$i
+    check ovn-ic-nbctl --wait=sb sync
+    if test $i = 1; then
+        check ovn-nbctl set nb_global . options:ic-route-learn=true
+    fi
+    check ovn-nbctl lr-add lr$i
+    check ovn-nbctl lrp-add lr$i lrp-lr$i-ts1 aa:aa:aa:aa:aa:0$i \
+        169.254.100.$i/24
+    check ovn-nbctl lsp-add-router-port ts1 lsp-ts1-lr$i lrp-lr$i-ts1
+    if test $i != 1; then
+        check ovn-nbctl lrp-add lr$i lrp-local 00:00:00:00:00:0$i \
+            10.200.0.1/16
+    fi
+    check ovn-nbctl --wait=sb sync
+done
+check ovn-ic-nbctl --wait=sb sync
+
+route_nexthops() {
+    ovn_as az1 ovn-sbctl --bare --columns=actions find Logical_Flow \
+        external_ids:stage-name=lr_in_ip_routing | \
+        grep -o 'reg0 = 169\.254\.100\.[[0-9]]*' | cut -d' ' -f3 | \
+        sort -u | tr '\n' ' '
+}
+
+check_az1_incremental() {
+    for node in routes group_ecmp_route; do
+        AT_CHECK([as az1/northd ovn-appctl -t ovn-northd \
+                      inc-engine/show-stats $node recompute], [0], [0
+])
+    done
+}
+
+rebuild_route_flows() {
+    check ovn_as az1 ovn-nbctl --wait=sb lr-route-add lr1 10.250.0.0/16 \
+        169.254.100.9
+    check ovn_as az1 ovn-nbctl --wait=sb lr-route-del lr1 10.250.0.0/16
+}
+
+set_adv() {
+    local az=$1 adv=$2 n=$3
+    check as az1/northd ovn-appctl -t ovn-northd inc-engine/clear-stats
+    check ovn_as az$az ovn-nbctl --wait=sb set nb_global . \
+        options:ic-route-adv=$adv
+    check ovn-ic-nbctl --wait=sb sync
+    OVS_WAIT_UNTIL([test $(ovn_as az1 ovn-nbctl lr-route-list lr1 | \
+                           grep -c '10.200.0.0/16') = $n])
+    check ovn_as az1 ovn-nbctl --wait=sb sync
+}
+
+for i in 2 3 4 5; do
+    set_adv $i true $((i - 1))
+    check_az1_incremental
+done
+ovn_as az1
+check_row_count nb:Logical_Router_Static_Route 4 ip_prefix=10.200.0.1/16 \
+    options:origin=connected
+
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.2 169.254.100.3 169.254.100.4 169.254.100.5 ])
+
+set_adv 3 false 3
+check_az1_incremental
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.2 169.254.100.4 169.254.100.5 ])
+rebuild_route_flows
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.2 169.254.100.4 169.254.100.5 ])
+
+set_adv 5 false 2
+check_az1_incremental
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.2 169.254.100.4 ])
+rebuild_route_flows
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.2 169.254.100.4 ])
+
+set_adv 2 false 1
+check_az1_incremental
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.4 ])
+rebuild_route_flows
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.4 ])
+
+check as az1/northd ovn-appctl -t ovn-northd inc-engine/recompute
+check ovn_as az1 ovn-nbctl --wait=sb sync
+AT_CHECK([route_nexthops], [0], [dnl
+169.254.100.4 ])
+
+OVN_CLEANUP_IC([az1], [az2], [az3], [az4], [az5])
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([ovn-ic -- port sync])
 
 ovn_init_ic_db
