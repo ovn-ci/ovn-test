@@ -3722,6 +3722,22 @@ In the common case where the Ethernet destination has been resolved, this table
 advances the packet to the next table.  Otherwise, it composes and sends an ARP
 or IPv6 Neighbor Solicitation request.  It holds the following flows:
 
+- Unknown neighbor.  If the ``options:neigh_resolve_known_only`` column of
+  the ``Logical_Router`` is ``true``, for each logical router port *P*
+  connected to a logical switch whose neighbors are all known to OVN, and for
+  each of *P*'s networks *N*, a priority-105 flow with match
+  ``eth.dst == 00:00:00:00:00:00 && REGBIT_NEXTHOP_IS_IPV4 == 1 &&
+  outport == P && reg0 == N`` for IPv4, or
+  ``eth.dst == 00:00:00:00:00:00 && REGBIT_NEXTHOP_IS_IPV4 == 0 &&
+  outport == P && xxreg0 == N`` for IPv6, with action ``drop;``.  If *P* is a
+  distributed gateway port, the match is on ``outport == {P, CR}`` instead,
+  where *CR* is its chassis-redirect port.  These flows drop packets whose next
+  hop is in one of *P*'s networks but was resolved neither by a static entry
+  nor by a ``MAC_Binding``, instead of sending an ARP/IPv6 NS request for them.
+  They are not added for IPv6 link-local networks, nor if the logical switch is
+  an OVN-IC transit switch, has more than one router port, or has ports with
+  ``unknown`` addresses or of type ``localnet``, ``vtep`` or ``virtual``.
+
 - Unknown MAC address.  A priority-100 flow for IPv4 packets with match
   ``eth.dst == 00:00:00:00:00:00`` has the following actions::
 

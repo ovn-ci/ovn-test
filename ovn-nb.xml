@@ -3550,6 +3550,52 @@ or
           the automatic creation of these logical flows.
         </p>
       </column>
+      <column name="options" key="neigh_resolve_known_only"
+              type='{"type": "boolean"}'>
+        <p>
+          If set to <code>true</code>, for each router port connected to a
+          logical switch whose neighbors are all known to OVN, the router
+          drops packets whose next hop is in one of the port's
+          <ref column="networks" table="Logical_Router_Port"/> but could
+          not be resolved, neither by a static mapping built from the
+          switch ports' addresses nor by a dynamically learned MAC binding,
+          instead of sending an ARP/ND request for them.  This avoids
+          punting to <code>ovn-controller</code> every packet sent to an
+          address that is not in use anymore, e.g., the IP of a deleted
+          VM, which would only generate ARP/ND requests that nobody
+          answers.  It is <code>false</code> by default.
+        </p>
+
+        <p>
+          Only the addresses configured in the
+          <ref column="addresses" table="Logical_Switch_Port"/> column of
+          the switch ports are known statically; the
+          <ref column="port_security" table="Logical_Switch_Port"/> column
+          is not considered.  Other addresses in the router port's
+          networks, e.g., addresses used by ports with port security
+          disabled or allowed by prefixes or extra IPs in
+          <ref column="port_security" table="Logical_Switch_Port"/>,
+          secondary IPs or IPv6 addresses assigned by SLAAC that are not
+          configured in the port, are reachable from the router only after
+          a MAC binding is learned for them, e.g., from a gratuitous ARP
+          or an unsolicited neighbor advertisement (see
+          <ref column="options" key="always_learn_from_arp_request"/>).
+          If no such packet is sent, or the MAC binding ages out and is not
+          refreshed, packets sent to them are dropped instead of triggering
+          an ARP/ND request.  Addresses outside the router port's networks,
+          reached through a route whose next hop is known, are not
+          affected.  IPv6 link-local addresses are not affected either.
+        </p>
+
+        <p>
+          The option is ignored for router ports connected to a logical
+          switch that is an OVN-IC transit switch, that has more than one
+          router port, or that has ports with <code>unknown</code>
+          addresses, or of type <code>localnet</code>, <code>vtep</code>
+          or <code>virtual</code>, as neighbors not known to OVN are
+          expected there.
+        </p>
+      </column>
       <column name="options" key="always_learn_from_arp_request" type='{"type": "boolean"}'>
         <p>
           This option controls the behavior when handling IPv4 ARP requests or
