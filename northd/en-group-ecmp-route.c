@@ -205,11 +205,26 @@ route_sources_ecmp_compatible(enum route_source a, enum route_source b)
     return ecmp_group_source_class(a) == ecmp_group_source_class(b);
 }
 
+static bool
+unique_routes_remove(struct group_ecmp_datapath *gn,
+                     const struct parsed_route *route)
+{
+    struct unique_routes_node *ur;
+    HMAP_FOR_EACH_WITH_HASH (ur, hmap_node, route->hash, &gn->unique_routes) {
+        if (ur->route == route) {
+            hmap_remove(&gn->unique_routes, &ur->hmap_node);
+            free(ur);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Remove the unique_routes_node from the group, and return the parsed_route
  * pointed by the removed node. */
 static const struct parsed_route *
-unique_routes_remove(struct group_ecmp_datapath *gn,
-                     const struct parsed_route *route)
+unique_routes_remove_by_key(struct group_ecmp_datapath *gn,
+                            const struct parsed_route *route)
 {
     struct unique_routes_node *ur;
     HMAP_FOR_EACH_WITH_HASH (ur, hmap_node, route->hash, &gn->unique_routes) {
@@ -616,7 +631,7 @@ add_route(struct group_ecmp_datapath *gn, const struct parsed_route *pr)
         ecmp_groups_add_route(group, pr);
     } else {
         const struct parsed_route *existed_route =
-            unique_routes_remove(gn, pr);
+            unique_routes_remove_by_key(gn, pr);
         if (existed_route) {
             group = ecmp_groups_add(gn, existed_route);
             if (group) {
@@ -709,8 +724,7 @@ handle_deleted_route(struct group_ecmp_route_data *data,
         return false;
     }
 
-    const struct parsed_route *existing = unique_routes_remove(node, pr);
-    if (!existing) {
+    if (!unique_routes_remove(node, pr)) {
         /* The route must be part of an ecmp group. */
         if (pr->source == ROUTE_SOURCE_CONNECTED) {
             /* Connected routes are never part of an ecmp group.
