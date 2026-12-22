@@ -3185,7 +3185,8 @@ port on which the packet should be sent. These values saved to the conntrack
 fields when the initial ingress traffic is received over the ECMP route and
 committed to conntrack. If ``REGBIT_KNOWN_ECMP_NH`` is set, the priority-10300
 flows in this stage set the ``outport``, while the ``eth.dst`` is set by flows
-at the ARP/ND Resolution stage.
+at the ARP/ND Resolution stage.  A TCP SYN goes through ECMP selection
+instead (priority-10301 flow, or priority-10302 if it matches the protocol).
 
 This table contains the following logical flows:
 

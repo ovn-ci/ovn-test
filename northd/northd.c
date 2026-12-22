@@ -13250,6 +13250,8 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
                                const struct ovn_port *out_port,
                                const struct parsed_route *route,
                                struct ds *route_match,
+                               const char *protocol,
+                               const char *select_actions,
                                struct lflow_ref *lflow_ref)
 {
     struct ds match = DS_EMPTY_INITIALIZER;
@@ -13311,9 +13313,25 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
     ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING, 10300, ds_cstr(&match),
                   ds_cstr(&actions), lflow_ref, WITH_HINT(route->source_hint));
 
-    /* Egress reply traffic for symmetric ECMP routes skips router policies. */
+    /* A SYN starts a connection.  A nexthop that is already stored belongs to
+     * an earlier connection with the same 5-tuple and may not be part of the
+     * route anymore. */
+    if (!protocol || !strcmp(protocol, "tcp")) {
+        ds_clear(&match);
+        ds_put_format(&match, "%s && %s && "
+                      "tcp.flags[1] == 1 && tcp.flags[4] == 0",
+                      ds_cstr(&ecmp_reply), ds_cstr(route_match));
+        ovn_lflow_add(lflows, od, S_ROUTER_IN_IP_ROUTING,
+                      protocol ? 10302 : 10301, ds_cstr(&match),
+                      select_actions, lflow_ref,
+                      WITH_HINT(route->source_hint));
+    }
+
+    /* Egress reply traffic for symmetric ECMP routes skips router policies.
+     * Reset the ECMP group id that selection has set for a SYN. */
     ovn_lflow_add(lflows, od, S_ROUTER_IN_POLICY, 65535, ds_cstr(&ecmp_reply),
-                  "next;", lflow_ref, WITH_HINT(route->source_hint));
+                  REG_ECMP_GROUP_ID" = 0; next;", lflow_ref,
+                  WITH_HINT(route->source_hint));
 
     /* Use REG_ECMP_ETH_FULL to pass the eth field from ct_label to eth.dst to
      * avoid masked access to ct_label. Otherwise it may prevent OVS flow
@@ -13327,6 +13345,8 @@ add_ecmp_symmetric_reply_flows(struct lflow_table *lflows,
                          REG_ECMP_ETH_FULL " = ct_label;"
                          " eth.dst = " REG_ECMP_ETH_FIELD ";"
                          " pop(" REG_ECMP_ETH_FULL "); next;";
+    /* Not for a SYN that went through ECMP selection. */
+    ds_put_cstr(&ecmp_reply, " && "REGBIT_NEEDS_ECMP_STATEFUL_COMMIT" == 0");
     ovn_lflow_add(lflows, od, S_ROUTER_IN_ARP_RESOLVE, 200,
                   ds_cstr(&ecmp_reply), action, lflow_ref,
                   WITH_HINT(route->source_hint));
@@ -13421,7 +13441,10 @@ build_ecmp_route_flow(struct lflow_table *lflows,
 
     /* Add per member flow */
     struct ds match = DS_EMPTY_INITIALIZER;
+    struct ds select_actions = DS_EMPTY_INITIALIZER;
     struct sset visited_ports = SSET_INITIALIZER(&visited_ports);
+
+    ds_clone(&select_actions, &actions);
     VECTOR_FOR_EACH_PTR (&eg->route_list, er) {
         const struct parsed_route *route = er->route;
 
@@ -13450,7 +13473,8 @@ build_ecmp_route_flow(struct lflow_table *lflows,
             add_ecmp_symmetric_reply_flows(lflows, od, route->lrp_addr_s,
                                            is_ipv4_nexthop,
                                            route->out_port,
-                                           route, &route_match,
+                                           route, &route_match, protocol,
+                                           ds_cstr(&select_actions),
                                            lflow_ref);
         }
 
@@ -13477,6 +13501,7 @@ build_ecmp_route_flow(struct lflow_table *lflows,
                       ds_cstr(&match), ds_cstr(&actions), lflow_ref,
                       WITH_HINT(route->source_hint));
     }
+    ds_destroy(&select_actions);
     sset_destroy(&visited_ports);
     ds_destroy(&match);
     ds_destroy(&route_match);

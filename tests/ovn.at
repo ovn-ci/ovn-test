@@ -48885,3 +48885,102 @@ AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG \
 OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
+
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ECMP symmetric reply - SYN with a stored nexthop])
+AT_KEYWORDS([ecmp])
+ovn_start
+
+# The replies of a nexthop may bypass the router.  The conntrack entry of the
+# connection then stays in SYN_SENT, with the nexthop stored.  The next SYN with
+# the same 5-tuple must not use it.
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+AT_CHECK([ovs-appctl dpctl/ct-disable-tcp-seq-chk], [0], [ignore])
+
+check ovn-nbctl lr-add gr -- set Logical_Router gr options:chassis=hv1
+check ovn-nbctl lrp-add gr gr-join 00:00:00:00:ff:01 10.0.1.1/24
+check ovn-nbctl lrp-add gr gr-path 00:00:00:00:ff:02 10.0.2.1/24
+for n in join path; do
+    check ovn-nbctl ls-add $n
+    check ovn-nbctl lsp-add-router-port $n $n-gr gr-$n
+done
+add_port() {
+    check ovn-nbctl lsp-add $1 $2 -- lsp-set-addresses $2 "$3 $4"
+    check ovs-vsctl -- add-port br-int hv1-$2 -- \
+        set interface hv1-$2 external-ids:iface-id=$2 \
+        options:tx_pcap=hv1/$2-tx.pcap options:rxq_pcap=hv1/$2-rx.pcap
+}
+add_port join src f0:00:00:00:01:02 10.0.1.2
+add_port path m1 f0:00:00:00:02:11 10.0.2.11
+add_port path m2 f0:00:00:00:02:12 10.0.2.12
+wait_for_ports_up src m1 m2
+
+check ovn-nbctl --ecmp-symmetric-reply lr-route-add gr 0.0.0.0/0 10.0.2.11
+check ovn-nbctl --wait=hv sync
+
+# $1 = client port, $2 = TCP flags, $3 = "rpl" for the server's direction.
+send() {
+    a="nw_src=192.0.2.1,nw_dst=198.51.100.1,tp_src=$1,tp_dst=443"
+    if test "$3" = rpl; then
+        a="nw_src=198.51.100.1,nw_dst=192.0.2.1,tp_src=443,tp_dst=$1"
+    fi
+    check as hv1 ovs-appctl netdev-dummy/receive hv1-src $(ovs-ofctl \
+        compose-packet --bare "eth_src=f0:00:00:00:01:02,eth_dst=00:00:00:00:ff:01,tcp,nw_ttl=64,tcp_flags=$2,$a")
+}
+# Writes "member client-port" for every TCP packet the members received.
+rx() {
+    for m in m1 m2; do
+        $PYTHON "$ovs_srcdir/utilities/ovs-pcap.in" hv1/$m-tx.pcap | \
+            grep "^.\{24\}08004500.\{14\}06" | cut -c69-76 | \
+            sed "s/01bb//; s/^/$m /"
+    done
+}
+# Sends one packet per port of $2 with flags $3 (direction $4) and writes
+# "member client-port" lines to file $1.
+round() {
+    out=$1; n=0
+    rx > rx.before
+    for p in $2; do
+        send $p $3 $4
+        n=$((n + 1))
+    done
+    OVS_WAIT_UNTIL([rx > rx.after; test $(($(wc -l < rx.after) - $(wc -l < rx.before))) -ge $n])
+    sort rx.before > rx.b; sort rx.after > rx.a
+    comm -13 rx.b rx.a | sort -k 2 > $out
+}
+
+unanswered=$(seq 2001 2016)
+answered=$(seq 3001 3016)
+
+# With a single nexthop, m1.
+round r1 "$unanswered $answered" 0x002
+AT_CHECK([grep -c m1 r1], [0], [32
+])
+round r1b "$answered" 0x012 rpl
+round r1c "$answered" 0x010
+AT_CHECK([cat r1b r1c | grep -c m1], [0], [32
+])
+
+check ovn-nbctl --wait=hv --ecmp-symmetric-reply lr-route-add gr 0.0.0.0/0 10.0.2.12
+
+# Established connections stay on m1.
+round r2a "$answered" 0x010
+round r2b "$answered" 0x010 rpl
+AT_CHECK([cat r2a r2b | grep -c m1], [0], [32
+])
+
+# A SYN goes where it would go without a conntrack entry.
+round r2 "$unanswered" 0x002
+AT_CHECK([as hv1 ovs-appctl dpctl/flush-conntrack])
+round expout "$unanswered" 0x002
+AT_CHECK([grep -c m2 expout], [0], [ignore])
+AT_CHECK([cat r2], [0], [expout])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
