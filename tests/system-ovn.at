@@ -24479,6 +24479,125 @@ AT_CLEANUP
 ])
 
 OVN_FOR_EACH_NORTHD([
+AT_SETUP([dynamic-routing - VRF created when peer port is claimed after Advertised_Route])
+AT_KEYWORDS([dynamic-routing])
+
+VRF_RESERVE([1344])
+
+# ovn-controller creates the VRF and installs the Advertised_Routes only
+# during a route-exchange sync, and that sync only happens when an en_route
+# recompute sees a local logical router with non-empty peer_ports.  If the
+# last recompute runs while peer_ports is empty (the LRP is claimed but its
+# peer LSP is not), every later SB update is swallowed by the incremental
+# handlers: the LS-side peer port is not route-exchange relevant and no
+# further Advertised_Route change arrives.  The sync never arms and the VRF
+# is never created, without any log line.  This reproduces the intermittent
+# "Invalid VRF" failure of the admin-override test in the system-dpdk job.
+# The peer LSP is linked while its claim is deferred (the temporary
+# requested-chassis option stands in for the SB-readonly window of the
+# original flake), so the claim completes in a later pass that does not
+# re-trigger en_route.
+
+ovn_start
+OVS_TRAFFIC_VSWITCHD_START()
+
+ADD_BR([br-int])
+check ovs-vsctl \
+    -- set Open_vSwitch . external-ids:system-id=hv1 \
+    -- set Open_vSwitch . external-ids:ovn-remote=unix:$ovs_base/ovn-sb/ovn-sb.sock \
+    -- set Open_vSwitch . external-ids:ovn-encap-type=geneve \
+    -- set Open_vSwitch . external-ids:ovn-encap-ip=169.0.0.1 \
+    -- set bridge br-int fail-mode=secure other-config:disable-in-band=true
+
+start_daemon ovn-controller
+
+# Gateway router with dynamic routing; its router port has no peer LSP yet,
+# so lr-origin is a local datapath with empty peer_ports.
+check ovn-nbctl lr-add lr-origin \
+    -- set Logical_Router lr-origin options:chassis=hv1 \
+                                    options:dynamic-routing=true \
+                                    options:dynamic-routing-vrf-id=1344
+check ovn-nbctl lrp-add lr-origin lr-origin-pub 00:de:ad:00:00:01 \
+        192.168.0.1/24 \
+    -- set Logical_Router_Port lr-origin-pub \
+            options:dynamic-routing-redistribute="lb" \
+            options:dynamic-routing-maintain-vrf=true
+
+OVS_WAIT_UNTIL([test "$(ovn-sbctl get Port_Binding lr-origin-pub up)" = "true"])
+
+# Attach the distributed LB before the peer LSP exists.  Northd emits the
+# LB-sourced Advertised_Route on lr-origin with no tracked_port, and the
+# route insertion is consumed by a recompute that still sees empty
+# peer_ports.
+check ovn-nbctl lb-add lb0 172.16.1.10:80 192.168.0.10:80
+check ovn-nbctl set Load_Balancer lb0 options:distributed=true
+check ovn-nbctl --wait=hv lr-lb-add lr-origin lb0
+
+# Verify the route has no tracked_port.
+wait_row_count sb:Advertised_Route 1 \
+    ip_prefix='"172.16.1.10"' tracked_port='[[]]'
+
+# Freeze the controller so that the peer-link transaction (which updates
+# both Port_Bindings in one northd transaction) and a temporary claim
+# block are processed together in one deterministic pass.
+check ovn-appctl -t ovn-controller debug/pause
+OVS_WAIT_UNTIL([test x$(ovn-appctl -t ovn-controller debug/status) = "xpaused"])
+
+# Create the peer LSP.  Since the peer router is a gateway router,
+# pub-lr-origin also becomes an l3gateway port claimed by hv1, and
+# lr-origin-pub gains options:peer.
+check ovn-nbctl --wait=sb ls-add ls-pub \
+    -- lsp-add ls-pub pub-lr-origin \
+    -- set Logical_Switch_Port pub-lr-origin type=router \
+                                           options:router-port=lr-origin-pub \
+                                           addresses=router
+
+# Prevent hv1 from claiming pub-lr-origin in the upcoming pass, deferring
+# the claim to a later one, just like the SB-readonly window in the flaky
+# run deferred it.
+check ovn-sbctl set Port_Binding pub-lr-origin options:requested-chassis=hv999
+AT_CHECK([ovn-sbctl get Port_Binding pub-lr-origin options:requested-chassis], [0], [dnl
+hv999
+])
+
+check ovn-appctl -t ovn-controller debug/resume
+OVS_WAIT_UNTIL([test x$(ovn-appctl -t ovn-controller debug/status) = "xrunning"])
+# Two sequential appctl round trips guarantee that ovn-controller completed
+# at least one full main-loop iteration, i.e. the batch above was processed
+# with the claim of pub-lr-origin blocked.
+OVS_WAIT_UNTIL([test x$(ovn-appctl -t ovn-controller debug/status) = "xrunning"])
+
+# Unblock the claim.  It now completes in a pass that does not track
+# lr-origin-pub, so the peer relation lands in lr-origin's peer_ports
+# without any en_route recompute and the route-exchange sync never
+# arms.
+check ovn-sbctl remove Port_Binding pub-lr-origin options requested-chassis
+
+# Only the final end state is asserted, so the test passes with any fix
+# that eventually recomputes en_route after the peer relation appears.
+OVN_ROUTE_EQUAL([ovnvrf1344], [dnl
+blackhole 172.16.1.10 proto ovn metric 1000])
+
+OVS_APP_EXIT_AND_WAIT([ovn-controller])
+
+as ovn-sb
+OVS_APP_EXIT_AND_WAIT([ovsdb-server])
+
+as ovn-nb
+OVS_APP_EXIT_AND_WAIT([ovsdb-server])
+
+as northd
+OVS_APP_EXIT_AND_WAIT([ovn-northd])
+
+as
+OVS_TRAFFIC_VSWITCHD_STOP(["/failed to query port patch-.*/d
+/connection dropped.*/d
+/modprobe.*vrf/d"])
+
+AT_CLEANUP
+])
+
+OVN_FOR_EACH_NORTHD([
 AT_SETUP([CT extraction limited to LB VIPs])
 AT_KEYWORDS([ovnlb ct_extract])
 AT_SKIP_IF([test $HAVE_NCAT = no])

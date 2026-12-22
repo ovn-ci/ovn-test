@@ -5632,6 +5632,12 @@ struct ed_type_route {
 
     /* Contains struct advertise_datapath_entry */
     struct hmap announce_routes;
+    /* True if the last en_route run found a locally bound port (or its
+     * peer) relevant to route exchange.  This can be set even while no
+     * datapath is announced yet (e.g. its peer port is not claimed), and
+     * lets the route_exchange node tell a readiness gate that never
+     * opens apart from a chassis without dynamic routing. */
+    bool has_relevant_local_port;
     struct ovsdb_idl *ovnsb_idl;
 };
 
@@ -5700,6 +5706,31 @@ en_route_run(const struct engine_context *eng_ctx OVS_UNUSED,
     sset_clear(r_ctx_out.filtered_ports);
 
     route_run(&r_ctx_in, &r_ctx_out);
+
+    /* Track whether any locally bound port (or its peer) is relevant to
+     * route exchange, even if no datapath is currently announced: the
+     * route_exchange node uses this to tell a readiness gate that never
+     * opens apart from a chassis that simply has no dynamic routing.  */
+    re_data->has_relevant_local_port = false;
+    struct simap_node *lnode;
+    SIMAP_FOR_EACH (lnode, &rt_data->local_lports) {
+        const struct sbrec_port_binding *pb =
+            lport_lookup_by_name(sbrec_port_binding_by_name, lnode->name);
+        if (!pb) {
+            /* An interface can have an iface-id set for a port that is not
+             * (yet) in the Southbound database. */
+            continue;
+        }
+        const struct sbrec_port_binding *peer =
+            lport_get_peer(pb, sbrec_port_binding_by_name);
+        if (route_exchange_find_port(sbrec_port_binding_by_name, chassis,
+                                     pb, NULL)
+            || route_exchange_find_port(sbrec_port_binding_by_name, chassis,
+                                        peer, NULL)) {
+            re_data->has_relevant_local_port = true;
+            break;
+        }
+    }
 
     return EN_UPDATED;
 }
@@ -5772,10 +5803,12 @@ route_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
      * runtime_data:
      * 1. A datapath binding has changed that is already taking part in route
      *    exchange.
-     * 2. A route-exchange relevant port went form local to remote or the
+     * 2. A route-exchange relevant port went from local to remote or the
      *    other way round.
      * 3. A tracked_port went from local to remote or the other way round.
-     * */
+     * 4. The peer of a route-exchange relevant port went from local to remote
+     *    or the other way round.
+     */
     struct tracked_datapath *t_dp;
     HMAP_FOR_EACH (t_dp, node, &rt_data->tracked_dp_bindings) {
         struct tracked_datapath *re_t_dp =
@@ -5793,6 +5826,15 @@ route_runtime_data_handler(const struct engine_context *eng_ctx OVS_UNUSED,
 
             if (route_exchange_find_port(sbrec_port_binding_by_name, chassis,
                                          lport->pb, NULL)) {
+                /* XXX: Until we get I-P support for route exchange we need to
+                 * request recompute. */
+                return EN_UNHANDLED;
+            }
+
+            const struct sbrec_port_binding *peer =
+                lport_get_peer(lport->pb, sbrec_port_binding_by_name);
+            if (route_exchange_find_port(sbrec_port_binding_by_name, chassis,
+                                         peer, NULL)) {
                 /* XXX: Until we get I-P support for route exchange we need to
                  * request recompute. */
                 return EN_UNHANDLED;
@@ -5866,6 +5908,8 @@ route_sb_port_binding_data_handler(
      * 1. The port_binding is part of a router datapath that already takes
      *    part in route exchange.
      * 2. The port_binding is now becoming part of route exchange.
+     * 3. The port_binding is the peer of a port that is (or is becoming)
+     *    part of route exchange.
      *
      * We do not need to handle port_bindings that are tracked_ports and switch
      * between being local and remote. This is handled as part of the
@@ -5883,6 +5927,15 @@ route_sb_port_binding_data_handler(
 
         if (route_exchange_find_port(sbrec_port_binding_by_name,
                                      chassis, sbrec_pb, NULL)) {
+            /* XXX: Until we get I-P support for route exchange we need to
+             * request recompute. */
+            return EN_UNHANDLED;
+        }
+
+        const struct sbrec_port_binding *peer =
+            lport_get_peer(sbrec_pb, sbrec_port_binding_by_name);
+        if (route_exchange_find_port(sbrec_port_binding_by_name, chassis,
+                                     peer, NULL)) {
             /* XXX: Until we get I-P support for route exchange we need to
              * request recompute. */
             return EN_UNHANDLED;
@@ -6138,6 +6191,11 @@ struct ed_type_route_exchange {
      * during the start-up bootstrap and while the Advertised_Route
      * table is reloaded after an SB reconnect. */
     bool initial_sync_completed;
+    /* Start of the current period (ms, time_msec()) during which the
+     * readiness gate stayed closed although SB data had loaded and dynamic
+     * routing was locally active.  Zero when the gate is open or dynamic
+     * routing is not locally active. */
+    long long int gate_deferred_since;
 };
 
 static void
@@ -6202,6 +6260,55 @@ route_exchange_ready(struct engine_node *node,
                : re->initial_sync_completed);
 }
 
+#define ROUTE_EXCHANGE_GATE_DEFERRED_WARN_MS 30000
+
+/* Warn at most every ROUTE_EXCHANGE_GATE_DEFERRED_WARN_MS while the
+ * route-exchange readiness gate stays closed although SB data has loaded
+ * and dynamic routing is (or should be) active locally: a gate that never
+ * opens means the VRFs and Advertised_Routes are never installed, which
+ * would otherwise be completely silent.  The check only runs when the
+ * route_exchange node runs (its sync or the 'sb_ro'/'sb_cond_seqno'
+ * handler), so a gate that never opens stays silent on a fully
+ * quiescent southbound, which is acceptable. */
+static void
+route_exchange_check_gate_deferred(struct engine_node *node,
+                                   struct ed_type_route_exchange *re,
+                                   const struct controller_engine_ctx
+                                       *ctrl_ctx,
+                                   bool ready)
+{
+    /* The normal start-up window before the SB dump completes must not
+     * warn: the gate is expected to be closed there. */
+    if (ready || !ctrl_ctx->sb_all_data_loaded) {
+        re->gate_deferred_since = 0;
+        return;
+    }
+
+    struct ed_type_route *route_data = engine_get_input_data("route", node);
+    if (hmap_is_empty(&route_data->announce_routes)
+        && !route_data->has_relevant_local_port) {
+        /* No local dynamic routing; a closed gate is the normal state. */
+        re->gate_deferred_since = 0;
+        return;
+    }
+
+    long long int now = time_msec();
+    if (!re->gate_deferred_since) {
+        re->gate_deferred_since = now;
+        return;
+    }
+
+    if (now - re->gate_deferred_since > ROUTE_EXCHANGE_GATE_DEFERRED_WARN_MS) {
+        VLOG_WARN("Route exchange sync has been deferred for over %d ms "
+                  "although a local port with dynamic routing exists; "
+                  "VRFs and Advertised_Routes are not installed until "
+                  "the sync runs.", ROUTE_EXCHANGE_GATE_DEFERRED_WARN_MS);
+        /* Re-arm so that a persistent deferral warns again after
+         * another period. */
+        re->gate_deferred_since = now;
+    }
+}
+
 /* Re-evaluates the initial-dump readiness gate and, if ready, runs the
  * kernel sync (which also retries any SB write left pending by a previous
  * sync).  Returns true if a sync actually ran. */
@@ -6211,6 +6318,7 @@ route_exchange_sync(struct engine_node *node,
                     const struct engine_context *eng_ctx)
 {
     bool ready = route_exchange_ready(node, re, eng_ctx->client_ctx);
+    route_exchange_check_gate_deferred(node, re, eng_ctx->client_ctx, ready);
 
     if (re->initial_routes_loaded && !ready) {
         /* The set of local route-exchange datapaths changed or the SB
@@ -6368,6 +6476,7 @@ route_exchange_sb_handler(const struct engine_context *eng_ctx,
     }
 
     bool ready = route_exchange_ready(node, re, eng_ctx->client_ctx);
+    route_exchange_check_gate_deferred(node, re, eng_ctx->client_ctx, ready);
     if (re->initial_routes_loaded == ready && !re->sb_changes_pending) {
         /* The readiness gate did not flip and there is no SB write left
          * over from a previous attempt: this event is not relevant to us. */
