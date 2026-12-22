@@ -3022,6 +3022,85 @@ OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
 
+AT_SETUP([ovn-controller - release binding when OVS iface is cleared or changed and deleted in one batch])
+AT_KEYWORDS([ovn])
+ovn_start
+
+net_add n1
+
+sim_add hv1
+as hv1
+ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+check ovn-nbctl ls-add ls1 -- lsp-add ls1 lsp1 -- lsp-add ls1 lsp2 -- lsp-add ls1 lsp3
+
+as hv1
+check ovs-vsctl -- add-port br-int vif1 -- \
+    set Interface vif1 external_ids:iface-id=lsp1 -- \
+    add-port br-int vif2 -- \
+    set Interface vif2 external_ids:iface-id=lsp2 -- \
+    add-port br-int vif3 -- \
+    set Interface vif3 external_ids:iface-id=lsp3
+
+wait_for_ports_up
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-bindings], [0], [dnl
+Local bindings:
+name: [[lsp1]], OVS interface name : [[vif1]], num binding lports : [[1]]
+primary lport : [[lsp1]]
+----------------------------------------
+name: [[lsp2]], OVS interface name : [[vif2]], num binding lports : [[1]]
+primary lport : [[lsp2]]
+----------------------------------------
+name: [[lsp3]], OVS interface name : [[vif3]], num binding lports : [[1]]
+primary lport : [[lsp3]]
+----------------------------------------
+])
+
+# Case 1: clear iface-id and delete the interface in one batch. Pause
+# ovn-controller so that both OVS interface updates are read by a single
+# ovsdb_idl_run() call, before the I-P engine runs.
+sleep_controller hv1
+as hv1
+check ovs-vsctl remove Interface vif1 external_ids iface-id
+check ovs-vsctl del-port br-int vif1
+wake_up_controller hv1
+
+# lsp1 must no longer be bound to this chassis.
+OVS_WAIT_UNTIL([test -z "$(ovn-sbctl --bare --columns chassis find Port_Binding logical_port=lsp1)"])
+
+# No local binding may refer to the deleted interface.
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-bindings], [0], [dnl
+Local bindings:
+name: [[lsp2]], OVS interface name : [[vif2]], num binding lports : [[1]]
+primary lport : [[lsp2]]
+----------------------------------------
+name: [[lsp3]], OVS interface name : [[vif3]], num binding lports : [[1]]
+primary lport : [[lsp3]]
+----------------------------------------
+])
+
+# Case 2: change iface-id to a value with no binding, and delete the interface
+# in one batch.
+sleep_controller hv1
+as hv1
+check ovs-vsctl set Interface vif3 external_ids:iface-id=lsp5
+check ovs-vsctl del-port br-int vif3
+wake_up_controller hv1
+
+# lsp3 must no longer be bound to this chassis.
+OVS_WAIT_UNTIL([test -z "$(ovn-sbctl --bare --columns chassis find Port_Binding logical_port=lsp3)"])
+
+AT_CHECK([as hv1 ovn-appctl -t ovn-controller debug/dump-local-bindings], [0], [dnl
+Local bindings:
+name: [[lsp2]], OVS interface name : [[vif2]], num binding lports : [[1]]
+primary lport : [[lsp2]]
+----------------------------------------
+])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+
 AT_SETUP([ovn-controller - ssl/tls ciphers using command line options])
 AT_KEYWORDS([ovn])
 AT_SKIP_IF([test "$HAVE_OPENSSL" = no])

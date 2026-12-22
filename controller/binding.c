@@ -2863,7 +2863,9 @@ binding_handle_ovs_interface_changes(struct binding_ctx_in *b_ctx_in,
                 cleared_iface_id = old_iface_id;
             }
         } else {
-            cleared_iface_id = iface_id;
+            /* The row may have lost its iface-id before it was deleted, so
+             * use the iface-id saved in local_iface_ids. */
+            cleared_iface_id = old_iface_id;
         }
 
         if (cleared_iface_id) {
