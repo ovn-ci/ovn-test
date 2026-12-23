@@ -748,6 +748,32 @@
       </dd>
 
       <dt>
+        <code>external_ids:ovn-startup-sync-ts</code> in the
+        <code>Bridge</code> table
+      </dt>
+
+      <dd>
+        <p>
+          This key represents the timestamp (in milliseconds) at which OVS
+          had confirmed the flow updates that <code>ovn-controller</code>
+          sent up to one iteration after its startup phase, the first of
+          them replacing the flows left by a previous process.  The startup
+          phase waits for the initial Southbound data that
+          <code>ovn-controller</code> monitors, and the existing flows stay
+          in OVS until it ends, so while this key is absent or older than
+          <code>ovn-startup-ts</code>, the flows in OVS may still be the ones
+          installed by a previous <code>ovn-controller</code> process.
+          Unlike <code>ovn-nb-cfg-ts</code>, it does not depend on
+          <code>OVN_Northbound.NB_Global.nb_cfg</code> changing after the
+          start.  It is set once per process, and is not tied to the current
+          OpenFlow connection to OVS: it is not refreshed when the connection
+          is re-established.  Both keys are taken from the wall clock, so a
+          step back of the clock can leave this key older than
+          <code>ovn-startup-ts</code> after the sync.
+        </p>
+      </dd>
+
+      <dt>
         <code>external_ids:ovn-nb-cfg</code> in the <code>Bridge</code> table
       </dt>
 

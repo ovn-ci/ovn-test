@@ -146,6 +146,7 @@ static unixctl_cb_func debug_delay_nb_cfg_report;
 #define OVS_NB_CFG_TS_NAME "ovn-nb-cfg-ts"
 #define OVS_NB_CFG_SB_TS_NAME "ovn-nb-cfg-sb-ts"
 #define OVS_STARTUP_TS_NAME "ovn-startup-ts"
+#define OVS_STARTUP_SYNC_TS_NAME "ovn-startup-sync-ts"
 
 static struct engine *engine;
 
@@ -200,6 +201,16 @@ struct pending_pkt {
 
 /* Registered ofctrl seqno type for nb_cfg propagation. */
 static size_t ofctrl_seq_type_nb_cfg;
+
+/* State of the first flow sync after startup, stamped on br-int as
+ * OVS_STARTUP_SYNC_TS_NAME. */
+static struct {
+    size_t seq_type;        /* Registered sequence number type. */
+    uint64_t req;           /* Last requested sequence number. */
+    bool pending;           /* A request awaits confirmation. */
+    bool post_delay_run;    /* One iteration ran after the startup delay. */
+    int64_t ts;             /* Wall clock time of the sync, or 0. */
+} startup_sync;
 
 static void
 remove_newline(char *s)
@@ -977,6 +988,47 @@ store_startup_ts(const struct ovsrec_bridge *br_int,
     br_int_set_ts(br_int, ovs_txn, OVS_STARTUP_TS_NAME, daemon_startup_ts());
 }
 
+/* Requests a sequence number that is confirmed once OVS has confirmed all
+ * the flow updates sent so far, the first of them being the replacement of
+ * the flows left by a previous process.  Like the main loop, it waits for
+ * one iteration that runs with daemon_started_recently() false, so that the
+ * flow changes computed in that iteration are included. */
+static void
+request_startup_sync(void)
+{
+    if (startup_sync.ts || startup_sync.pending
+        || daemon_started_recently()) {
+        return;
+    }
+    if (!startup_sync.post_delay_run) {
+        startup_sync.post_delay_run = true;
+        poll_immediate_wake();
+        return;
+    }
+    ofctrl_seqno_update_create(startup_sync.seq_type, ++startup_sync.req);
+    startup_sync.pending = true;
+}
+
+/* Stamps br-int with the time of the first flow sync after startup. */
+static void
+store_startup_sync(const struct ovsrec_bridge *br_int,
+                   struct ovsdb_idl_txn *ovs_txn)
+{
+    struct ofctrl_acked_seqnos *acked =
+        ofctrl_acked_seqnos_get(startup_sync.seq_type);
+
+    if (startup_sync.pending && acked->last_acked >= startup_sync.req) {
+        startup_sync.pending = false;
+        startup_sync.ts = time_wall_msec();
+    }
+    ofctrl_acked_seqnos_destroy(acked);
+
+    if (startup_sync.ts) {
+        br_int_set_ts(br_int, ovs_txn, OVS_STARTUP_SYNC_TS_NAME,
+                      startup_sync.ts);
+    }
+}
+
 static const char *
 get_transport_zones(const struct ovsrec_open_vswitch_table *ovs_table)
 {
@@ -1106,6 +1158,15 @@ en_ofctrl_is_connected_run(const struct engine_context *eng_ctx,
         /* Flush ofctrl seqno requests when the ofctrl connection goes down. */
         if (!of_data->connected) {
             ofctrl_seqno_flush();
+            /* The flushed request will never be confirmed: request again.
+             * ofctrl_seqno_flush() restarts the request numbers while
+             * ofctrl keeps its last confirmed one, so if a flow update was
+             * already confirmed (the first one after startup replaces the
+             * flows of a previous process), the new request is confirmed
+             * without waiting for the reinstall on the new connection.
+             * Otherwise it is confirmed after the initial flow replacement
+             * on the new connection. */
+            startup_sync.pending = false;
             if_status_mgr_clear(ctrl_ctx->if_mgr);
             pinctrl_seqno_flush();
         }
@@ -8553,6 +8614,7 @@ main(int argc, char *argv[])
 
     /* Register ofctrl seqno types. */
     ofctrl_seq_type_nb_cfg = ofctrl_seqno_add_type();
+    startup_sync.seq_type = ofctrl_seqno_add_type();
 
     patch_init();
     pinctrl_init();
@@ -9331,6 +9393,7 @@ main(int argc, char *argv[])
                             ovnsb_cond_seqno, ovnsb_expected_cond_seqno);
                         ofctrl_stamped_seqno_update_create(
                             ofctrl_seq_type_nb_cfg, snap.nb_cfg, snap.ts);
+                        request_startup_sync();
                     }
 
                     struct local_binding_data *binding_data =
@@ -9418,6 +9481,7 @@ main(int argc, char *argv[])
             store_nb_cfg(ovnsb_idl_txn, ovs_idl_txn, chassis_private,
                          br_int, delay_nb_cfg_report,
                          n_opts ? n_opts->enable_ch_nb_cfg_update : true);
+            store_startup_sync(br_int, ovs_idl_txn);
 
             if (pending_pkt.conn) {
                 struct ed_type_addr_sets *as_data =

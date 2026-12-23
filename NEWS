@@ -128,6 +128,9 @@ Post v26.09.0
    - ovn-controller now sets "external_ids:ovn-startup-ts" on the integration
      bridge as soon as the bridge is available, without waiting for the
      Southbound connection.
+   - ovn-controller now sets "external_ids:ovn-startup-sync-ts" on the
+     integration bridge once OVS has confirmed the first flows installed
+     after the process started.  See ovn-controller(8).
 
 OVN v26.09.0 - xxx xx xxxx
 --------------------------
