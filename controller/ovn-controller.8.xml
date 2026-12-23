@@ -741,7 +741,9 @@
       <dd>
         <p>
           This key represents the timestamp (in milliseconds) at which
-          <code>ovn-controller</code> process was started.
+          <code>ovn-controller</code> process was started.  It is set as soon
+          as the integration bridge is available in the local OVS database,
+          even if the Southbound database is unreachable.
         </p>
       </dd>
 

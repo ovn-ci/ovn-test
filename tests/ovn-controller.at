@@ -623,6 +623,41 @@ OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - startup timestamp without Southbound])
+AT_KEYWORDS([ovn startup])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+wait_row_count Chassis 1
+
+get_br_int_ts() {
+    ovs-vsctl get Bridge br-int external_ids:$1 | xargs
+}
+
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ovn-startup-ts])
+startup_ts=$(get_br_int_ts ovn-startup-ts)
+
+# A restart is stamped even when the Southbound is unreachable.
+sb_remote=$(ovs-vsctl get Open_vSwitch . external_ids:ovn-remote)
+OVN_CONTROLLER_EXIT([hv1], [--restart])
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-remote=unix:$ovs_base/ovn-sb/nonexistent.sock
+start_daemon ovn-controller
+OVS_WAIT_UNTIL([test "$(get_br_int_ts ovn-startup-ts)" -gt "$startup_ts"])
+
+check ovs-vsctl set Open_vSwitch . external_ids:ovn-remote="$sb_remote"
+check ovn-nbctl --wait=hv sync
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
 # Verify that SB_Global.nb_cfg_timestamp is written by northd and propagated
 # by ovn-controller to br-int external_ids as ovn-nb-cfg-sb-ts.  The SB
 # timestamp must be <= the local completion timestamp (ovn-nb-cfg-ts) because
