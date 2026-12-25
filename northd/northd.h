@@ -1002,7 +1002,7 @@ void lflow_handle_ls_stateful_changes(struct ls_stateful_tracked_data *,
                                       struct hmapx *dirty_lflow_refs);
 bool northd_handle_sb_port_binding_changes(
     const struct sbrec_port_binding_table *, struct hmap *ls_ports,
-    struct hmap *lr_ports);
+    struct hmap *lr_ports, const struct sset *svc_monitor_lsps);
 
 struct tracked_lb_data;
 bool northd_handle_lb_data_changes(struct tracked_lb_data *,

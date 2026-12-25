@@ -3432,6 +3432,17 @@ ovn_nf_svc_create(struct ovsdb_idl_txn *ovnsb_txn,
     }
 }
 
+/* Returns true if no chassis probes the services behind the port or is about
+ * to.  A port moving to an additional chassis is probed there next. */
+static bool
+svc_monitor_port_is_down(const struct sbrec_port_binding *sb)
+{
+    if (!sb->chassis) {
+        return !sb->n_additional_chassis;
+    }
+    return !sb->n_up || !sb->up[0];
+}
+
 static void
 ovn_lb_svc_create(struct ovsdb_idl_txn *ovnsb_txn,
                   const struct ovn_lb_datapaths *lb_dps,
@@ -3515,9 +3526,9 @@ ovn_lb_svc_create(struct ovsdb_idl_txn *ovnsb_txn,
                     backend_nb->svc_mon_src_ip);
             }
 
-            /* Unbound ports are not probed by any chassis: fail closed. */
+            /* Unprobed ports: fail closed. */
             if (!backend_nb->remote_backend &&
-                (!op->sb->chassis || !op->sb->n_up || !op->sb->up[0])
+                svc_monitor_port_is_down(op->sb)
                 && mon_info->sbrec_mon->status
                 && !strcmp(mon_info->sbrec_mon->status, "online")) {
                 sbrec_service_monitor_set_status(mon_info->sbrec_mon,
@@ -3858,8 +3869,8 @@ ovn_lsp_svc_monitors_process_port(
                                              lsp_hc->src_ip);
         }
 
-        /* Unbound ports are not probed by any chassis: fail closed. */
-        if ((!op->sb->chassis || !op->sb->n_up || !op->sb->up[0]) &&
+        /* Unprobed ports: fail closed. */
+        if (svc_monitor_port_is_down(op->sb) &&
             mon_info->sbrec_mon->status &&
             !strcmp(mon_info->sbrec_mon->status, "online")) {
             sbrec_service_monitor_set_status(mon_info->sbrec_mon, "offline");
@@ -5871,7 +5882,8 @@ fail:
 bool
 northd_handle_sb_port_binding_changes(
     const struct sbrec_port_binding_table *sbrec_port_binding_table,
-    struct hmap *ls_ports, struct hmap *lr_ports)
+    struct hmap *ls_ports, struct hmap *lr_ports,
+    const struct sset *svc_monitor_lsps)
 {
     const struct sbrec_port_binding *pb;
     static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
@@ -5933,6 +5945,14 @@ northd_handle_sb_port_binding_changes(
             if (op->sb != pb) {
                 VLOG_WARN_RL(&rl, "A port-binding for %s is updated with a new"
                              "IDL row, which is unusual.", pb->logical_port);
+                return false;
+            }
+            /* A released port lost the chassis it was moving to.  NB "up" does
+             * not change again, so recompute to update its svc monitors. */
+            if (!is_lrp && !pb->chassis && !pb->n_additional_chassis &&
+                sbrec_port_binding_is_updated(
+                    pb, SBREC_PORT_BINDING_COL_ADDITIONAL_CHASSIS) &&
+                sset_contains(svc_monitor_lsps, pb->logical_port)) {
                 return false;
             }
         }

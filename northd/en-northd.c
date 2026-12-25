@@ -186,7 +186,8 @@ northd_sb_port_binding_handler(const struct engine_context *eng_ctx OVS_UNUSED,
     northd_get_input_data(node, &input_data);
 
     if (!northd_handle_sb_port_binding_changes(
-        input_data.sbrec_port_binding_table, &nd->ls_ports, &nd->lr_ports)) {
+        input_data.sbrec_port_binding_table, &nd->ls_ports, &nd->lr_ports,
+        &nd->svc_monitor_lsps)) {
         return EN_UNHANDLED;
     }
 
