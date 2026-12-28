@@ -155,6 +155,35 @@ test_ofctrl_seqno_ack_seqnos(struct ovs_cmdl_context *ctx)
 }
 
 static void
+test_ofctrl_seqno_flush(struct ovs_cmdl_context *ctx OVS_UNUSED)
+{
+    ovs_assert(ofctrl_seqno_add_type() == 0);
+
+    /* Two requests confirmed by OVS on the first connection. */
+    ofctrl_seqno_update_create(0, 40);
+    ofctrl_seqno_update_create(0, 41);
+    uint64_t acked_flow_cfg = ofctrl_seqno_get_req_cfg();
+    printf("ofctrl-seqno-req-cfg: %"PRIu64"\n", acked_flow_cfg);
+    ofctrl_seqno_run(acked_flow_cfg);
+    test_dump_acked_seqnos(0);
+
+    /* The connection is lost, a new request is made. */
+    ofctrl_seqno_flush();
+    ofctrl_seqno_update_create(0, 42);
+    printf("ofctrl-seqno-req-cfg: %"PRIu64"\n", ofctrl_seqno_get_req_cfg());
+
+    /* Until OVS confirms a flow update on the new connection, the flow
+     * table code still reports the seqno confirmed on the previous one. */
+    ofctrl_seqno_run(acked_flow_cfg);
+    test_dump_acked_seqnos(0);
+
+    ofctrl_seqno_run(ofctrl_seqno_get_req_cfg());
+    test_dump_acked_seqnos(0);
+
+    ofctrl_seqno_destroy();
+}
+
+static void
 test_ofctrl_seqno_main(int argc, char *argv[])
 {
     set_program_name(argv[0]);
@@ -163,6 +192,8 @@ test_ofctrl_seqno_main(int argc, char *argv[])
          test_ofctrl_seqno_add_type, OVS_RO},
         {"ofctrl_seqno_ack_seqnos", NULL, 2, INT_MAX,
          test_ofctrl_seqno_ack_seqnos, OVS_RO},
+        {"ofctrl_seqno_flush", NULL, 0, 0,
+         test_ofctrl_seqno_flush, OVS_RO},
         {NULL, NULL, 0, 0, NULL, OVS_RO},
     };
     struct ovs_cmdl_context ctx;

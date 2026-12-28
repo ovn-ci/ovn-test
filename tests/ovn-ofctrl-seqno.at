@@ -257,3 +257,19 @@ ofctrl-seqno-type: 1
   4294967297
 ])
 AT_CLEANUP
+
+AT_SETUP([unit test -- ofctrl-seqno flush])
+AT_CHECK([ovstest test-ofctrl-seqno ofctrl_seqno_flush], [0], [dnl
+ofctrl-seqno-req-cfg: 2
+ofctrl-seqno-type: 0
+  last-acked 41
+  40
+  41
+ofctrl-seqno-req-cfg: 3
+ofctrl-seqno-type: 0
+  last-acked 41
+ofctrl-seqno-type: 0
+  last-acked 42
+  42
+])
+AT_CLEANUP

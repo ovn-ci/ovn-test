@@ -236,6 +236,11 @@ ofctrl_seqno_get_req_cfg(void)
 
 /* Should be called whenever the openflow connection to OVS is lost.  Flushes
  * all pending 'ofctrl_seqno_updates'.
+ *
+ * The request seqno is not reset: the flow table code keeps the last seqno
+ * confirmed by OVS on the previous connection, so restarting the numbering
+ * would make new requests look confirmed before their flows are installed
+ * on the new connection.
  */
 void
 ofctrl_seqno_flush(void)
@@ -246,8 +251,6 @@ ofctrl_seqno_flush(void)
     VECTOR_FOR_EACH_PTR (&ofctrl_seqno_states, state) {
         vector_clear(&state->acked_cfgs);
     }
-
-    ofctrl_req_seqno = 0;
 }
 
 void
