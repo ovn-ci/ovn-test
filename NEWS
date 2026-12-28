@@ -125,6 +125,9 @@ Post v26.09.0
      these will trigger a warning in ovn-northd and will be ignored.
      ovn-nbctl lr-policy-add will not allow policies with priority 0 to be
      added.
+   - ovn-controller now sets "external_ids:ovn-startup-ts" on the integration
+     bridge as soon as the bridge is available, without waiting for the
+     Southbound connection.
 
 OVN v26.09.0 - xxx xx xxxx
 --------------------------

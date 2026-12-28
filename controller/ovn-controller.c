@@ -910,16 +910,6 @@ store_nb_cfg(struct ovsdb_idl_txn *sb_txn, struct ovsdb_idl_txn *ovs_txn,
         ofctrl_acked_seqnos_get(ofctrl_seq_type_nb_cfg);
     uint64_t cur_cfg = acked_nb_cfg_seqnos->last_acked;
     uint64_t cur_cfg_sb_ts = acked_nb_cfg_seqnos->last_acked_req_ts;
-    int64_t startup_ts = daemon_startup_ts();
-
-    if (ovs_txn && br_int
-            && startup_ts != smap_get_ullong(&br_int->external_ids,
-                                             OVS_STARTUP_TS_NAME, 0)) {
-        char *startup_ts_str = xasprintf("%"PRId64, startup_ts);
-        ovsrec_bridge_update_external_ids_setkey(br_int, OVS_STARTUP_TS_NAME,
-                                                 startup_ts_str);
-        free(startup_ts_str);
-    }
 
     if (!cur_cfg) {
         goto done;
@@ -962,6 +952,29 @@ store_nb_cfg(struct ovsdb_idl_txn *sb_txn, struct ovsdb_idl_txn *ovs_txn,
 
 done:
     ofctrl_acked_seqnos_destroy(acked_nb_cfg_seqnos);
+}
+
+/* Sets the timestamp 'ts' in 'key' of br-int external_ids, if it differs. */
+static void
+br_int_set_ts(const struct ovsrec_bridge *br_int,
+              struct ovsdb_idl_txn *ovs_txn, const char *key, int64_t ts)
+{
+    if (ovs_txn && br_int
+            && ts != smap_get_ullong(&br_int->external_ids, key, 0)) {
+        char *ts_str = xasprintf("%"PRId64, ts);
+        ovsrec_bridge_update_external_ids_setkey(br_int, key, ts_str);
+        free(ts_str);
+    }
+}
+
+/* Stamps br-int with the start time of this process.  It does not wait for
+ * the Southbound connection, so that a restart is visible on br-int even
+ * while the Southbound is unreachable. */
+static void
+store_startup_ts(const struct ovsrec_bridge *br_int,
+                 struct ovsdb_idl_txn *ovs_txn)
+{
+    br_int_set_ts(br_int, ovs_txn, OVS_STARTUP_TS_NAME, daemon_startup_ts());
 }
 
 static const char *
@@ -8994,6 +9007,7 @@ main(int argc, char *argv[])
         if (ovs_idl_txn) {
             store_chassis_index_if_needed(ovs_table);
         }
+        store_startup_ts(br_int, ovs_idl_txn);
 
         if (ovsdb_idl_has_ever_connected(ovnsb_idl_loop.idl) &&
             northd_version_match && cfg) {
