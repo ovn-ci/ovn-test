@@ -658,6 +658,71 @@ OVN_CLEANUP([hv1])
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([ovn-controller - startup sync timestamp])
+AT_KEYWORDS([ovn startup])
+ovn_start
+
+net_add n1
+sim_add hv1
+as hv1
+check ovs-vsctl add-br br-phys
+ovn_attach n1 br-phys 192.168.0.1
+
+wait_row_count Chassis 1
+
+get_br_int_ts() {
+    ovs-vsctl get Bridge br-int external_ids:$1 | xargs
+}
+
+# The first flow sync after the start is stamped without any nb_cfg change.
+OVS_WAIT_UNTIL([ovs-vsctl get Bridge br-int external_ids:ovn-startup-sync-ts])
+startup_ts=$(get_br_int_ts ovn-startup-ts)
+AT_CHECK([test "$(get_br_int_ts ovn-startup-sync-ts)" -ge "$startup_ts"])
+
+# A restarted ovn-controller stamps it again after its own start, and by then
+# the flows left in OVS before the restart are gone.
+OVN_CONTROLLER_EXIT([hv1], [--restart])
+check ovs-ofctl add-flow br-int \
+    "priority=1,dl_src=00:00:00:00:de:ad,actions=drop"
+start_daemon ovn-controller
+OVS_WAIT_UNTIL([test "$(get_br_int_ts ovn-startup-ts)" -gt "$startup_ts"])
+startup_ts=$(get_br_int_ts ovn-startup-ts)
+OVS_WAIT_UNTIL([test "$(get_br_int_ts ovn-startup-sync-ts)" -ge "$startup_ts"])
+AT_CHECK([ovs-ofctl dump-flows br-int dl_src=00:00:00:00:de:ad | \
+          grep -c actions], [1], [0
+])
+
+# Without the Southbound the start is stamped, but not the sync: the flows in
+# OVS are still the ones of the previous process.
+sync_ts=$(get_br_int_ts ovn-startup-sync-ts)
+sb_remote=$(ovs-vsctl get Open_vSwitch . external_ids:ovn-remote)
+OVN_CONTROLLER_EXIT([hv1], [--restart])
+check ovs-ofctl add-flow br-int \
+    "priority=1,dl_src=00:00:00:00:de:ad,actions=drop"
+check ovs-vsctl set Open_vSwitch . \
+    external_ids:ovn-remote=unix:$ovs_base/ovn-sb/nonexistent.sock
+start_daemon ovn-controller
+OVS_WAIT_UNTIL([test "$(get_br_int_ts ovn-startup-ts)" -gt "$startup_ts"])
+# Without the Southbound the startup phase cannot end, so one check is
+# enough: the old flows stay and the sync is not stamped.
+AT_CHECK([test "$(get_br_int_ts ovn-startup-sync-ts)" = "$sync_ts"])
+AT_CHECK([ovs-ofctl dump-flows br-int dl_src=00:00:00:00:de:ad | \
+          grep -c actions], [0], [1
+])
+
+# With the Southbound back, the sync is stamped after the new start.
+startup_ts=$(get_br_int_ts ovn-startup-ts)
+check ovs-vsctl set Open_vSwitch . external_ids:ovn-remote="$sb_remote"
+OVS_WAIT_UNTIL([test "$(get_br_int_ts ovn-startup-sync-ts)" -ge "$startup_ts"])
+AT_CHECK([ovs-ofctl dump-flows br-int dl_src=00:00:00:00:de:ad | \
+          grep -c actions], [1], [0
+])
+
+OVN_CLEANUP([hv1])
+AT_CLEANUP
+])
+
 # Verify that SB_Global.nb_cfg_timestamp is written by northd and propagated
 # by ovn-controller to br-int external_ids as ovn-nb-cfg-sb-ts.  The SB
 # timestamp must be <= the local completion timestamp (ovn-nb-cfg-ts) because
