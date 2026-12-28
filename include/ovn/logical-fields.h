@@ -51,10 +51,10 @@ BUILD_ASSERT_DECL(FLOW_N_REGS >= OVN_FLOW_N_REGS_SUPPORTED);
 #define MFF_LOG_FLAGS      MFF_REG10  /* One of MLF_* (32 bits). */
 CHECK_REG(FLAGS);
 #define MFF_LOG_DNAT_ZONE  MFF_REG11  /* conntrack dnat zone for gateway router
-                                       * (32 bits). */
+                                       * (0..15 of the 32 bits). */
 CHECK_REG(DNAT_ZONE);
 #define MFF_LOG_SNAT_ZONE  MFF_REG12  /* conntrack snat zone for gateway router
-                                       * (32 bits). */
+                                       * (0..15 of the 32 bits). */
 CHECK_REG(SNAT_ZONE);
 #define MFF_LOG_CT_ZONE    MFF_REG13  /* Logical conntrack zone for lports
                                        * (0..15 of the 32 bits). */

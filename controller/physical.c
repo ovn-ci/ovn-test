@@ -1367,10 +1367,10 @@ put_zones_ofpacts(const struct zone_ids *zone_ids, struct ofpbuf *ofpacts_p)
             put_load(zone_ids->ct, MFF_LOG_CT_ZONE, 0, 16, ofpacts_p);
         }
         if (zone_ids->dnat) {
-            put_load(zone_ids->dnat, MFF_LOG_DNAT_ZONE, 0, 32, ofpacts_p);
+            put_load(zone_ids->dnat, MFF_LOG_DNAT_ZONE, 0, 16, ofpacts_p);
         }
         if (zone_ids->snat) {
-            put_load(zone_ids->snat, MFF_LOG_SNAT_ZONE, 0, 32, ofpacts_p);
+            put_load(zone_ids->snat, MFF_LOG_SNAT_ZONE, 0, 16, ofpacts_p);
         }
     }
 }
@@ -2250,8 +2250,8 @@ consider_port_binding(const struct physical_ctx *ctx,
         size_t clone_ofs = ofpacts_p->size;
         struct ofpact_nest *clone = ofpact_put_CLONE(ofpacts_p);
         ofpact_put_CT_CLEAR(ofpacts_p);
-        put_load(0, MFF_LOG_DNAT_ZONE, 0, 32, ofpacts_p);
-        put_load(0, MFF_LOG_SNAT_ZONE, 0, 32, ofpacts_p);
+        put_load(0, MFF_LOG_DNAT_ZONE, 0, 16, ofpacts_p);
+        put_load(0, MFF_LOG_SNAT_ZONE, 0, 16, ofpacts_p);
         put_load(0, MFF_LOG_CT_ZONE, 0, 16, ofpacts_p);
         struct zone_ids peer_zones = get_zone_ids(peer, ctx->ct_zones);
         load_logical_ingress_metadata(peer, &peer_zones, ctx->n_encap_ips,

@@ -42,8 +42,8 @@ egress=$(ovn-debug uuid-to-cookie $(fetch_column logical_flow _uuid \
 cat << EOF > trace
 0. in_port=1, priority 100, cookie $pb_vm0
     set_field:0x4/0xffff->reg13
-    set_field:0x1->reg11
-    set_field:0x1->reg12
+    set_field:0x1/0xffff->reg11
+    set_field:0x1/0xffff->reg12
     set_field:0x1->metadata
     set_field:0x1->reg14
     set_field:0/0xffff0000->reg13
@@ -60,8 +60,8 @@ EOF
 AT_CHECK_UNQUOTED([cat trace | $PYTHON $top_srcdir/utilities/ovn_detrace.py.in], [0], [dnl
 0. in_port=1, priority 100, cookie $pb_vm0
     set_field:0x4/0xffff->reg13
-    set_field:0x1->reg11
-    set_field:0x1->reg12
+    set_field:0x1/0xffff->reg11
+    set_field:0x1/0xffff->reg12
     set_field:0x1->metadata
     set_field:0x1->reg14
     set_field:0/0xffff0000->reg13

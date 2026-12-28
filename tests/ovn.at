@@ -10638,6 +10638,16 @@ done
 
 OVS_WAIT_UNTIL([test `ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG | grep REG13 | wc -l` -eq 4])
 
+# Loading and clearing NAT zones must preserve the upper 16 bits.
+check ovn-nbctl --wait=hv sync
+for reg in REG11 REG12; do
+    AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_PHY_TO_LOG |
+              grep -Fc "NXM_NX_$reg[[0..15]]"], [0], [4
+])
+    AT_CHECK([ovs-ofctl dump-flows br-int table=OFTABLE_LOG_TO_PHY |
+              grep -F "load:0->NXM_NX_$reg[[0..15]]"], [0], [ignore])
+done
+
 OVN_CLEANUP([hv1])
 
 AT_CLEANUP

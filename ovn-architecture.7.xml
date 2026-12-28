@@ -1289,11 +1289,13 @@
       Fields that denote the connection tracking zones for routers.  These
       values only have local significance and are not meaningful between
       chassis.  OVN stores the zone information for north to south traffic
-      (for DNATting or ECMP symmetric replies) in Open vSwitch
+      (for DNATting or ECMP symmetric replies) in the lower 16 bits of
+      Open vSwitch extension register number 11.
         <!-- Keep the following in sync with MFF_LOG_DNAT_ZONE and
-        MFF_LOG_SNAT_ZONE in ovn/lib/logical-fields.h. -->
-      extension register number 11 and zone information for south to north
-      traffic (for SNATing) in Open vSwitch extension register number 12.
+             MFF_LOG_SNAT_ZONE in include/ovn/logical-fields.h. -->
+      OVN stores the zone information for south to north traffic (for
+      SNATing) in the lower 16 bits of Open vSwitch extension register
+      number 12.
     </dd>
 
     <dt>Encap ID for logical ports</dt>
