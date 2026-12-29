@@ -4041,8 +4041,27 @@ struct ed_type_northd_options {
                          * be tunnelled or sent via the localnet
                          * port.  Default value is 'false'. */
     bool enable_ch_nb_cfg_update;
+    uint16_t tunnel_mtu;
 };
 
+/* Returns the tunnel MTU in 'value', which comes from the setting named
+ * 'source', or 'def' if it is unset or invalid.  Zero means that multichassis
+ * PMTU discovery uses the VIF MTU. */
+static uint16_t
+parse_tunnel_mtu(const char *value, const char *source, uint16_t def)
+{
+    if (!value) {
+        return def;
+    }
+
+    int mtu;
+    if (!str_to_int(value, 10, &mtu) || mtu <= 0 || mtu > UINT16_MAX) {
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(5, 5);
+        VLOG_WARN_RL(&rl, "Invalid tunnel MTU in %s: %s", source, value);
+        return def;
+    }
+    return mtu;
+}
 
 static void *
 en_northd_options_init(struct engine_node *node OVS_UNUSED,
@@ -4079,6 +4098,10 @@ en_northd_options_run(const struct engine_context *eng_ctx OVS_UNUSED,
                         true)
         : true;
 
+    n_opts->tunnel_mtu = parse_tunnel_mtu(
+        sb_global ? smap_get(&sb_global->options, "tunnel_mtu") : NULL,
+        "options:tunnel_mtu", 0);
+
     return EN_UPDATED;
 }
 
@@ -4113,6 +4136,14 @@ en_northd_options_sb_sb_global_handler(
 
     if (enable_ch_nb_cfg_update != n_opts->enable_ch_nb_cfg_update) {
         n_opts->enable_ch_nb_cfg_update = enable_ch_nb_cfg_update;
+        result = EN_HANDLED_UPDATED;
+    }
+
+    uint16_t tunnel_mtu = parse_tunnel_mtu(
+        sb_global ? smap_get(&sb_global->options, "tunnel_mtu") : NULL,
+        "options:tunnel_mtu", 0);
+    if (tunnel_mtu != n_opts->tunnel_mtu) {
+        n_opts->tunnel_mtu = tunnel_mtu;
         result = EN_HANDLED_UPDATED;
     }
 
@@ -5129,6 +5160,12 @@ static void init_physical_ctx(struct engine_node *node,
     p_ctx->flow_tunnels = non_vif_data->flow_tunnels;
     p_ctx->use_flow_based_tunnels = non_vif_data->use_flow_based_tunnels;
     p_ctx->always_tunnel = n_opts->always_tunnel;
+    const struct ovsrec_open_vswitch *cfg =
+        ovsrec_open_vswitch_table_first(ovs_table);
+    p_ctx->tunnel_mtu = parse_tunnel_mtu(
+        cfg ? get_chassis_external_id_value(&cfg->external_ids, chassis_id,
+                                             "ovn-tunnel-mtu", NULL) : NULL,
+        "external_ids:ovn-tunnel-mtu", n_opts->tunnel_mtu);
     p_ctx->evpn_bindings = &eb_data->bindings;
     p_ctx->evpn_multicast_groups = &eb_data->multicast_groups;
     p_ctx->evpn_fdbs = &efdb_data->fdbs;

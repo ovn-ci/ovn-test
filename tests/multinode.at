@@ -1120,6 +1120,182 @@ AT_CLEANUP
 PMTUD_SWITCH_TESTS(["geneve"])
 PMTUD_SWITCH_TESTS(["vxlan"])
 
+AT_SETUP([ovn multinode pmtu - multichassis port])
+# Migrate a VIF of a switch with a localnet port from chassis-1 to chassis-2.
+# While the port is bound to both chassis its traffic is tunneled, so packets
+# that don't fit in a tunnel must be answered with an ICMP error.
+#
+# chassis-1 and chassis-3 support both Geneve and VXLAN, chassis-2 supports
+# VXLAN only:
+# - chassis-1 has a VXLAN tunnel to the other chassis of the port but a Geneve
+#   tunnel, with a bigger overhead, to chassis-3 where the peer is.  The bigger
+#   overhead must be used.
+# - chassis-2 has only VXLAN tunnels.
+
+# Check that ovn-fake-multinode setup is up and running
+check_fake_multinode_setup
+
+# Delete the multinode NB and OVS resources before starting the test.
+cleanup_multinode_resources
+
+m_as ovn-chassis-1 ip link del migrator-p
+m_as ovn-chassis-2 ip link del migrator-p
+m_as ovn-chassis-3 ip link del peer-p
+
+for c in ovn-chassis-1 ovn-chassis-2 ovn-chassis-3; do
+    on_exit "m_as $c ovs-vsctl set open . external-ids:ovn-encap-type=geneve"
+    on_exit "m_as $c ovs-vsctl remove open . external-ids ovn-tunnel-mtu"
+    check m_as $c ovs-vsctl set open . \
+        external-ids:ovn-bridge-mappings=public:br-ex
+done
+check m_as ovn-chassis-1 ovs-vsctl set open . \
+    external-ids:ovn-encap-type=geneve,vxlan
+check m_as ovn-chassis-2 ovs-vsctl set open . \
+    external-ids:ovn-encap-type=vxlan
+check m_as ovn-chassis-3 ovs-vsctl set open . \
+    external-ids:ovn-encap-type=geneve,vxlan
+
+OVS_WAIT_UNTIL([m_as ovn-chassis-1 ip link show | grep -q genev_sys])
+OVS_WAIT_UNTIL([m_as ovn-chassis-1 ip link show | grep -q vxlan_sys])
+OVS_WAIT_UNTIL([m_as ovn-chassis-2 ip link show | grep -q vxlan_sys])
+OVS_WAIT_UNTIL([m_as ovn-chassis-3 ip link show | grep -q genev_sys])
+OVS_WAIT_UNTIL([m_as ovn-chassis-3 ip link show | grep -q vxlan_sys])
+
+check multinode_nbctl ls-add sw0
+check multinode_nbctl lsp-add-localnet-port sw0 ln-sw0 public
+check multinode_nbctl lsp-add sw0 migrator                              \
+    -- lsp-set-addresses migrator "50:54:00:00:00:09 10.0.0.9 1000::9"  \
+    -- lsp-set-options migrator requested-chassis=ovn-chassis-1
+check multinode_nbctl lsp-add sw0 peer                                  \
+    -- lsp-set-addresses peer "50:54:00:00:00:03 10.0.0.3 1000::3"
+
+for c in ovn-chassis-1 ovn-chassis-2; do
+    m_as $c /data/create_fake_vm.sh migrator migrator 50:54:00:00:00:09 1500 10.0.0.9 24 10.0.0.1 1000::9/64 1000::a
+done
+m_as ovn-chassis-3 /data/create_fake_vm.sh peer peer 50:54:00:00:00:03 1500 10.0.0.3 24 10.0.0.1 1000::3/64 1000::a
+
+m_wait_for_ports_up
+check multinode_nbctl --wait=hv sync
+
+# check_fits(chassis, size)
+# Check that IP packets of 'size' bytes that must not be fragmented go from
+# migrator on 'chassis' to peer and back.  The first packet after a change of
+# the port binding may be lost while the network learns the new location of
+# the port, so wait for connectivity first.
+check_fits() {
+    local chassis=$1 size=$2
+    echo "migrator on $chassis: $size bytes must fit"
+    OVS_WAIT_UNTIL([m_as $chassis ip netns exec migrator ping -q -c 1 -W 1 10.0.0.3])
+    OVS_WAIT_UNTIL([m_as $chassis ip netns exec migrator ping -6 -q -c 1 -W 1 1000::3])
+    M_NS_CHECK_EXEC([$chassis], [migrator], [ping -q -c 3 -i 0.3 -w 2 -M do -s $((size - 28)) 10.0.0.3 | FORMAT_PING], \
+[0], [dnl
+3 packets transmitted, 3 received, 0% packet loss, time 0ms
+])
+    M_NS_CHECK_EXEC([$chassis], [migrator], [ping -6 -q -c 3 -i 0.3 -w 2 -M do -s $((size - 48)) 1000::3 | FORMAT_PING], \
+[0], [dnl
+3 packets transmitted, 3 received, 0% packet loss, time 0ms
+])
+}
+
+# check_too_big(chassis, mtu)
+# Check that 1500 byte IP packets from migrator on 'chassis' to peer are
+# answered with an ICMP error that reports 'mtu'.
+check_too_big() {
+    local chassis=$1 mtu=$2
+    echo "migrator on $chassis: 1500 bytes must not fit, expected MTU $mtu"
+    M_NS_CHECK_EXEC([$chassis], [migrator], [ping -c 5 -i 0.3 -s 1472 -M do 10.0.0.3 2>&1 | grep -q "mtu = $mtu"])
+    M_NS_CHECK_EXEC([$chassis], [migrator], [ping -6 -c 5 -i 0.3 -s 1452 -M do 1000::3 2>&1 | grep -q "mtu=$mtu"])
+}
+
+# wait_limit(chassis, limit)
+# Wait until all packet size checks on 'chassis' use 'limit'.
+# An empty 'limit' means that there must be no such checks.
+wait_limit() {
+    local chassis=$1 limit=$2
+    echo "packet size checks on $chassis: expected limit '$limit'"
+    OVS_WAIT_UNTIL([test "$limit" = "$(m_as $chassis ovs-ofctl dump-flows br-int table=OFTABLE_OUTPUT_LARGE_PKT_DETECT | sed -n 's/.*check_pkt_larger(\([[0-9]]*\)).*/\1/p' | sort -u)"])
+}
+
+# forget_pmtu(chassis, port)
+# Make 'port' on 'chassis' forget the path MTUs that it has learned.
+forget_pmtu() {
+    local chassis=$1 port=$2
+    M_NS_CHECK_EXEC([$chassis], [$port], [ip route flush dev $port])
+    M_NS_CHECK_EXEC([$chassis], [$port], [ip route add 10.0.0.0/24 dev $port])
+    M_NS_CHECK_EXEC([$chassis], [$port], [ip -6 route flush dev $port])
+    M_NS_CHECK_EXEC([$chassis], [$port], [ip -6 route add 1000::/64 dev $port])
+}
+
+AS_BOX([Before the migration])
+# Traffic uses the localnet port, there is no tunnel overhead.
+wait_limit ovn-chassis-1 ""
+wait_limit ovn-chassis-2 ""
+check_fits ovn-chassis-1 1500
+
+AS_BOX([During the migration])
+check multinode_nbctl --wait=hv lsp-set-options migrator \
+    requested-chassis=ovn-chassis-1,ovn-chassis-2
+ch2=$(m_fetch_column Chassis _uuid name=ovn-chassis-2)
+m_wait_column "$ch2" Port_Binding additional_chassis logical_port=migrator
+
+# 1500 - 58 (Geneve) on chassis-1 and 1500 - 50 (VXLAN) on chassis-2.  The MTU
+# reported by the ICMP error is 18 bytes (Ethernet header and VLAN tag) less.
+wait_limit ovn-chassis-1 1442
+wait_limit ovn-chassis-2 1450
+check multinode_nbctl --wait=hv sync
+
+check_fits ovn-chassis-1 1424
+check_fits ovn-chassis-2 1432
+check_too_big ovn-chassis-1 1424
+check_too_big ovn-chassis-2 1432
+
+AS_BOX([During the migration, with a tunnel MTU])
+# The underlay MTU is 1500, so IP packets of exactly 1500 - 58 (Geneve) or
+# 1500 - 50 (VXLAN) bytes fit.  The limit also includes the 14 bytes of the
+# Ethernet header.  chassis-3 doesn't host migrator but checks packet sizes
+# too, for its Geneve tunnels.
+wait_limit ovn-chassis-3 ""
+check multinode_nbctl --wait=hv set NB_Global . options:tunnel_mtu=1500
+wait_limit ovn-chassis-1 1456
+wait_limit ovn-chassis-2 1464
+wait_limit ovn-chassis-3 1456
+forget_pmtu ovn-chassis-1 migrator
+forget_pmtu ovn-chassis-2 migrator
+check_fits ovn-chassis-1 1442
+check_fits ovn-chassis-2 1442
+check_too_big ovn-chassis-1 1442
+check_too_big ovn-chassis-2 1450
+
+echo "peer on ovn-chassis-3: 1500 bytes must not fit"
+M_NS_CHECK_EXEC([ovn-chassis-3], [peer], [ping -c 5 -i 0.3 -s 1472 -M do 10.0.0.9 2>&1 | grep -q "mtu = 1442"])
+M_NS_CHECK_EXEC([ovn-chassis-3], [peer], [ping -6 -c 5 -i 0.3 -s 1452 -M do 1000::9 2>&1 | grep -q "mtu=1442"])
+
+# A chassis can have its own tunnel MTU.
+check m_as ovn-chassis-1 ovs-vsctl set open . external-ids:ovn-tunnel-mtu=1400
+wait_limit ovn-chassis-1 1356
+wait_limit ovn-chassis-2 1464
+check m_as ovn-chassis-1 ovs-vsctl remove open . external-ids ovn-tunnel-mtu
+wait_limit ovn-chassis-1 1456
+
+check multinode_nbctl --wait=hv remove NB_Global . options tunnel_mtu
+wait_limit ovn-chassis-1 1442
+wait_limit ovn-chassis-2 1450
+wait_limit ovn-chassis-3 ""
+
+AS_BOX([After the migration])
+check multinode_nbctl --wait=hv lsp-set-options migrator \
+    requested-chassis=ovn-chassis-2
+m_wait_column "" Port_Binding additional_chassis logical_port=migrator
+wait_limit ovn-chassis-1 ""
+wait_limit ovn-chassis-2 ""
+check multinode_nbctl --wait=hv sync
+
+forget_pmtu ovn-chassis-2 migrator
+forget_pmtu ovn-chassis-3 peer
+check_fits ovn-chassis-2 1500
+
+AT_CLEANUP
+
 AT_SETUP([ovn provider network - always_tunnel])
 
 # Check that ovn-fake-multinode setup is up and running

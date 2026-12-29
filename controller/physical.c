@@ -1895,9 +1895,8 @@ setup_activation_strategy(const struct sbrec_port_binding *binding,
  */
 static void
 determine_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
-                         const struct sbrec_port_binding *binding,
                          const struct sbrec_port_binding *mcp,
-                         uint16_t mtu, bool is_ipv6, int direction)
+                         uint16_t pkt_len, bool is_ipv6, int direction)
 {
     struct ofpbuf ofpacts;
     ofpbuf_init(&ofpacts, 0);
@@ -1906,20 +1905,20 @@ determine_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
     struct match match;
     match_init_catchall(&match);
     match_set_dl_type(&match, htons(is_ipv6 ? ETH_TYPE_IPV6 : ETH_TYPE_IP));
-    match_set_metadata(&match, htonll(binding->datapath->tunnel_key));
+    match_set_metadata(&match, htonll(mcp->datapath->tunnel_key));
     match_set_reg(&match, direction - MFF_REG0, mcp->tunnel_key);
 
     /* reg9[1] is REGBIT_PKT_LARGER as defined by northd */
     struct ofpact_check_pkt_larger *pkt_larger =
         ofpact_put_CHECK_PKT_LARGER(&ofpacts);
-    pkt_larger->pkt_len = mtu;
+    pkt_larger->pkt_len = pkt_len;
     pkt_larger->dst.field = mf_from_id(MFF_REG9);
     pkt_larger->dst.ofs = 1;
 
     put_resubmit(OFTABLE_OUTPUT_LARGE_PKT_PROCESS, &ofpacts);
     ofctrl_add_flow(flow_table, OFTABLE_OUTPUT_LARGE_PKT_DETECT, 100,
-                    binding->header_.uuid.parts[0], &match, &ofpacts,
-                    &binding->header_.uuid);
+                    mcp->header_.uuid.parts[0], &match, &ofpacts,
+                    &mcp->header_.uuid);
     ofpbuf_uninit(&ofpacts);
 }
 
@@ -1934,14 +1933,13 @@ determine_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
  */
 static void
 reply_icmp_error_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
-                                const struct sbrec_port_binding *binding,
                                 const struct sbrec_port_binding *mcp,
                                 uint16_t mtu, bool is_ipv6, int direction)
 {
     struct match match;
     match_init_catchall(&match);
     match_set_dl_type(&match, htons(is_ipv6 ? ETH_TYPE_IPV6 : ETH_TYPE_IP));
-    match_set_metadata(&match, htonll(binding->datapath->tunnel_key));
+    match_set_metadata(&match, htonll(mcp->datapath->tunnel_key));
     match_set_reg(&match, direction - MFF_REG0, mcp->tunnel_key);
     match_set_reg_masked(&match, MFF_REG9 - MFF_REG0, 1 << 1, 1 << 1);
 
@@ -1994,7 +1992,6 @@ reply_icmp_error_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
     struct ofpact_ip_ttl *ip_ttl = ofpact_put_SET_IP_TTL(&inner_ofpacts);
     ip_ttl->ttl = 255;
 
-    uint16_t frag_mtu = mtu - ETHERNET_OVERHEAD;
     size_t note_offset;
     if (is_ipv6) {
         /* icmp6.type = 2 (Packet Too Big) */
@@ -2009,7 +2006,7 @@ reply_icmp_error_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
         /* icmp6.frag_mtu */
         note_offset = encode_start_ovn_field_note(OVN_ICMP6_FRAG_MTU,
                                                   &inner_ofpacts);
-        ovs_be32 frag_mtu_ovs = htonl(frag_mtu);
+        ovs_be32 frag_mtu_ovs = htonl(mtu);
         ofpbuf_put(&inner_ofpacts, &frag_mtu_ovs, sizeof(frag_mtu_ovs));
     } else {
         /* icmp4.type = 3 (Destination Unreachable) */
@@ -2024,7 +2021,7 @@ reply_icmp_error_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
         /* icmp4.frag_mtu = */
         note_offset = encode_start_ovn_field_note(OVN_ICMP4_FRAG_MTU,
                                                   &inner_ofpacts);
-        ovs_be16 frag_mtu_ovs = htons(frag_mtu);
+        ovs_be16 frag_mtu_ovs = htons(mtu);
         ofpbuf_put(&inner_ofpacts, &frag_mtu_ovs, sizeof(frag_mtu_ovs));
     }
     encode_finish_ovn_field_note(note_offset, &inner_ofpacts);
@@ -2040,8 +2037,8 @@ reply_icmp_error_if_pkt_too_big(struct ovn_desired_flow_table *flow_table,
     encode_finish_controller_op(oc_offset, &ofpacts);
 
     ofctrl_add_flow(flow_table, OFTABLE_OUTPUT_LARGE_PKT_PROCESS, 100,
-                    binding->header_.uuid.parts[0], &match, &ofpacts,
-                    &binding->header_.uuid);
+                    mcp->header_.uuid.parts[0], &match, &ofpacts,
+                    &mcp->header_.uuid);
 
     ofpbuf_uninit(&inner_ofpacts);
     ofpbuf_uninit(&ofpacts);
@@ -2066,63 +2063,111 @@ get_tunnel_overhead(struct chassis_tunnel const *tun)
     return overhead;
 }
 
+/* Returns the largest IP packet, in bytes, that multichassis port 'mcp' can
+ * exchange with any peer and stores the corresponding frame length in
+ * '*pkt_len'.  Returns 0 if the limit is not known. */
 static uint16_t
 get_effective_mtu(const struct sbrec_port_binding *mcp,
-                  struct vector *remote_tunnels,
-                  const struct if_status_mgr *if_mgr)
+                  const struct physical_ctx *ctx, uint16_t *pkt_len)
 {
-    /* Use interface MTU as a base for calculation */
-    uint16_t iface_mtu = if_status_mgr_iface_get_mtu(if_mgr,
-                                                     mcp->logical_port);
-    if (!iface_mtu) {
-        return 0;
-    }
-
-    /* Iterate over all peer tunnels and find the biggest tunnel overhead */
+    /* The limit applies to all traffic of the port, whatever chassis the peer
+     * is on, so find the biggest overhead of all tunnels of this chassis and
+     * not only of the tunnels to the other chassis of the port. */
     uint16_t overhead = 0;
     const struct chassis_tunnel *tun;
-    VECTOR_FOR_EACH (remote_tunnels, tun) {
+    HMAP_FOR_EACH (tun, hmap_node, ctx->chassis_tunnels) {
         overhead = MAX(overhead, get_tunnel_overhead(tun));
     }
     if (!overhead) {
         return 0;
     }
 
-    return iface_mtu - overhead;
+    if (ctx->tunnel_mtu) {
+        /* The tunnel overhead includes the inner Ethernet header, so the rest
+         * of the tunnel MTU is all available to the inner IP packet.  Both IP
+         * versions use this limit, so it must be at least the minimum IPv6
+         * MTU.  Otherwise, PMTU discovery cannot converge and the generated
+         * ICMP errors can themselves exceed the limit and trigger more
+         * errors. */
+        uint16_t min_mtu = 1280 + overhead;
+        if (ctx->tunnel_mtu >= min_mtu) {
+            uint16_t ip_mtu = ctx->tunnel_mtu - overhead;
+            *pkt_len = ip_mtu + ETH_HEADER_LEN;
+            return ip_mtu;
+        }
+
+        static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 1);
+        VLOG_WARN_RL(&rl, "Tunnel MTU %"PRIu16" is too small; minimum is "
+                     "%"PRIu16" for overhead %"PRIu16,
+                     ctx->tunnel_mtu, min_mtu, overhead);
+    }
+
+    /* Without a usable tunnel MTU, base the limit on the VIF MTU, which is
+     * only known on the chassis that host the port. */
+    uint16_t iface_mtu = if_status_mgr_iface_get_mtu(ctx->if_mgr,
+                                                     mcp->logical_port);
+    if (!iface_mtu) {
+        return 0;
+    }
+
+    *pkt_len = iface_mtu - overhead;
+    return *pkt_len - ETHERNET_OVERHEAD;
 }
 
 static void
 handle_pkt_too_big_for_ip_version(struct ovn_desired_flow_table *flow_table,
-                                  const struct sbrec_port_binding *binding,
                                   const struct sbrec_port_binding *mcp,
-                                  uint16_t mtu, bool is_ipv6)
+                                  uint16_t pkt_len, uint16_t mtu, bool is_ipv6)
 {
     /* ingress */
-    determine_if_pkt_too_big(flow_table, binding, mcp, mtu, is_ipv6,
+    determine_if_pkt_too_big(flow_table, mcp, pkt_len, is_ipv6,
                              MFF_LOG_INPORT);
-    reply_icmp_error_if_pkt_too_big(flow_table, binding, mcp, mtu, is_ipv6,
+    reply_icmp_error_if_pkt_too_big(flow_table, mcp, mtu, is_ipv6,
                                     MFF_LOG_INPORT);
 
     /* egress */
-    determine_if_pkt_too_big(flow_table, binding, mcp, mtu, is_ipv6,
+    determine_if_pkt_too_big(flow_table, mcp, pkt_len, is_ipv6,
                              MFF_LOG_OUTPORT);
-    reply_icmp_error_if_pkt_too_big(flow_table, binding, mcp, mtu, is_ipv6,
+    reply_icmp_error_if_pkt_too_big(flow_table, mcp, mtu, is_ipv6,
                                     MFF_LOG_OUTPORT);
 }
 
 static void
 handle_pkt_too_big(struct ovn_desired_flow_table *flow_table,
-                   struct vector *remote_tunnels,
-                   const struct sbrec_port_binding *binding,
                    const struct sbrec_port_binding *mcp,
-                   const struct if_status_mgr *if_mgr)
+                   const struct physical_ctx *ctx)
 {
-    uint16_t mtu = get_effective_mtu(mcp, remote_tunnels, if_mgr);
+    uint16_t pkt_len;
+    uint16_t mtu = get_effective_mtu(mcp, ctx, &pkt_len);
     if (!mtu) {
         return;
     }
-    handle_pkt_too_big_for_ip_version(flow_table, binding, mcp, mtu, false);
-    handle_pkt_too_big_for_ip_version(flow_table, binding, mcp, mtu, true);
+    handle_pkt_too_big_for_ip_version(flow_table, mcp, pkt_len, mtu, false);
+    handle_pkt_too_big_for_ip_version(flow_table, mcp, pkt_len, mtu, true);
+}
+
+/* Path MTU discovery flows for a multichassis port.  While the port is bound
+ * to several chassis its traffic is tunneled instead of going through the
+ * localnet port (see enforce_tunneling_for_multichassis_ports()).  The flows
+ * match on the multichassis port only, so they are installed once per such
+ * port and owned by it: installing them once per remote port of the datapath
+ * produced identical duplicates and O(N^2) work in ofctrl.
+ *
+ * With a tunnel MTU the limit is also known on chassis that do not host the
+ * port but have to tunnel packets to it, so they install the flows as well. */
+static void
+put_multichassis_pkt_too_big_flows(const struct physical_ctx *ctx,
+                                   const struct local_datapath *ld,
+                                   const struct sbrec_port_binding *mcp,
+                                   struct ovn_desired_flow_table *flow_table)
+{
+    if (ctx->always_tunnel || !ld->localnet_port
+        || !simap_get(ctx->patch_ofports, ld->localnet_port->logical_port)
+        || !shash_find(&ld->multichassis_ports, mcp->logical_port)) {
+        return;
+    }
+
+    handle_pkt_too_big(flow_table, mcp, ctx);
 }
 
 /* XXX: Need to support flow-based tunnel for this function. */
@@ -2175,8 +2220,6 @@ enforce_tunneling_for_multichassis_ports(
                         binding->header_.uuid.parts[0], &match, &ofpacts,
                         &binding->header_.uuid);
         ofpbuf_uninit(&ofpacts);
-
-        handle_pkt_too_big(flow_table, &tuns, binding, mcp, ctx->if_mgr);
     }
     vector_destroy(&tuns);
 }
@@ -2211,6 +2254,8 @@ consider_port_binding(const struct physical_ctx *ctx,
     if (!(ld = get_local_datapath(ctx->local_datapaths, dp_key))) {
         return;
     }
+
+    put_multichassis_pkt_too_big_flows(ctx, ld, binding, flow_table);
 
     if (type == LP_VIF) {
         /* Table 104, priority 100.

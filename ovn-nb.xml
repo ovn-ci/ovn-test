@@ -427,6 +427,41 @@
         to true.
       </column>
 
+      <column name="options" key="tunnel_mtu">
+        <p>
+          Underlay MTU, in bytes, used for path MTU discovery on multichassis
+          logical ports.  This must be the smallest MTU supported along the
+          entire tunnel path between chassis.  It only affects the packet
+          size limit for multichassis ports on switches with a
+          <code>localnet</code> port and <ref column="options"
+          key="always_tunnel"/> disabled, on chassis with a bridge mapping
+          for that port's network.  OVN can't verify the value: if it is too
+          large, packets that do not fit in the tunnel path are lost without
+          an ICMP error.
+          A chassis can override this value with
+          <code>external_ids:ovn-tunnel-mtu</code>;
+          see <code>ovn-controller</code>(8).
+        </p>
+        <p>
+          Each chassis subtracts the largest overhead of its tunnels from this
+          value to determine the largest IP packet.  It checks the size of
+          traffic to and from multichassis ports, including ports that it does
+          not host.  Larger IP packets are dropped and receive ICMP
+          Fragmentation Needed or Packet Too Big errors.  For example, Geneve
+          over IPv4 has 58 bytes of overhead, so 9000 gives an IP MTU of 8942,
+          and 1558 is the smallest value that lets 1500-byte IP packets pass.
+        </p>
+        <p>
+          When unset, invalid, or below 1280 plus the same tunnel overhead
+          (1338 for Geneve over IPv4, 1358 if a chassis also has tunnels with
+          Geneve over IPv6), OVN falls back to the VIF MTU.  Only chassis that
+          host a multichassis port know its VIF MTU, so other chassis then do
+          not check packet sizes, and it can be smaller than the tunnel path
+          supports.  Upgrading OVN therefore does not raise the packet size
+          limit until this option is set.
+        </p>
+      </column>
+
       <column name="options" key="always_tunnel"
            type='{"type": "boolean"}'>
         <p>
