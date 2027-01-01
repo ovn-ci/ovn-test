@@ -19883,6 +19883,59 @@ OVN_CLEANUP([hv1],[hv2],[hv3])
 AT_CLEANUP
 ])
 
+OVN_FOR_EACH_NORTHD([
+AT_SETUP([Mirror - lport on an isolated remote switch])
+ovn_start
+
+net_add n1
+for i in 1 2; do
+    sim_add hv$i
+    as hv$i
+    check ovs-vsctl add-br br-phys
+    ovn_attach n1 br-phys 192.168.0.$i
+done
+
+# No port on the source switch is local to the sensor chassis.
+check ovn-nbctl --wait=hv \
+    ls-add source -- ls-add isolated -- \
+    lsp-add source src -- lsp-set-addresses src "02:00:00:00:00:01" -- \
+    lsp-add source dst -- lsp-set-addresses dst "02:00:00:00:00:02" -- \
+    lsp-add isolated sensor -- lsp-set-addresses sensor "02:00:00:00:00:03"
+
+as hv1
+check ovs-vsctl add-port br-int vifsrc -- \
+    set Interface vifsrc external_ids:iface-id=src
+check ovs-vsctl add-port br-int vifdst -- \
+    set Interface vifdst external_ids:iface-id=dst options:tx_pcap=hv1/dst.pcap
+as hv2
+check ovs-vsctl add-port br-int vifsensor -- \
+    set Interface vifsensor external_ids:iface-id=sensor \
+    options:tx_pcap=hv2/sensor.pcap
+
+OVN_POPULATE_ARP
+hv2_uuid=$(fetch_column sb:Chassis _uuid name=hv2)
+wait_column "$hv2_uuid" sb:Port_Binding chassis logical_port=sensor
+
+# Add the mirror after the sensor is bound.  Its synthetic port belongs
+# to the source datapath but must be claimed by the sensor chassis.
+check ovn-nbctl --wait=hv mirror-add tap lport from-lport sensor -- \
+    lsp-attach-mirror src tap
+wait_column "$hv2_uuid" sb:Port_Binding chassis mirror_port=sensor
+check ovn-nbctl --wait=hv sync
+
+packet='eth.src==02:00:00:00:00:01 && eth.dst==02:00:00:00:00:02 &&
+        ip4 && ip.ttl==64 && ip4.src==10.0.0.1 && ip4.dst==10.0.0.2 &&
+        udp && udp.src==53 && udp.dst==4369'
+OVS_WAIT_UNTIL([as hv1 ovs-appctl -t ovn-controller inject-pkt \
+    "inport==\"src\" && $packet"])
+echo $packet | ovstest test-ovn expr-to-packets > expected
+OVN_CHECK_PACKETS([hv1/dst.pcap], [expected])
+OVN_CHECK_PACKETS([hv2/sensor.pcap], [expected])
+
+OVN_CLEANUP([hv1],[hv2])
+AT_CLEANUP
+])
+
 OVN_FOR_EACH_NORTHD_NO_HV([
 AT_SETUP([Mirror - multiple mirror types attachment])
 ovn_start

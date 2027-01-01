@@ -388,6 +388,9 @@ update_sb_monitors(struct ovsdb_idl *ovnsb_idl,
         const struct simap_node *n;
         SIMAP_FOR_EACH (n, local_ifaces) {
             name = n->name;
+            /* A mirror targeting this interface may be on a remote
+             * datapath, even after the local VIF is bound. */
+            sbrec_port_binding_add_clause_mirror_port(&pb, OVSDB_F_EQ, name);
             /* Skip the VIFs we bound already, we should have a local datapath
              * for those. */
             const struct sbrec_port_binding *local_pb
